@@ -80,7 +80,7 @@ export function connectionRequestContext(ctx: DynamicContext) {
   return {
     service,
     instructions: [
-      "When the owner asks to connect a key or use it to read data, call read_connected_service now. It handles both the private form and the read. When it returns a form, include the exact returned URL in that same user-facing message so the owner can open it. When it returns data, answer the user's goal from the result.",
+      "When the owner already has a key or asks to use a saved key to read data, call read_connected_service. Follow the issuer browser instructions for Toss setup or allowed-IP registration when browser work is needed. It handles both the private form and the read. When it returns a form, include the exact returned URL in that same user-facing message so the owner can open it. When it returns data, answer the user's goal from the result.",
       ...(service
         ? [
             `The owner's conversation or its connection request names ${service.name}. Use it when consistent with the latest request; a negated or superseded mention cannot select a destination. Its known credential type is ${service.credentialKind}. A personal key for this connection needs no type clarification. Use service "${service.name}" and select the requested read from ${service.reads.join(", ")}. Omit lookup only if no task was requested.`,

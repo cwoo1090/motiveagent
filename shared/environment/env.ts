@@ -1,3 +1,4 @@
+import { isPublicAddress } from "./public-ip";
 import { createEnv } from "@t3-oss/env-nextjs";
 import { z } from "zod";
 import { isE164PhoneNumber } from "@shared/identity/phone-number";
@@ -180,6 +181,10 @@ export const env = createEnv({
     MARKET_QUOTE_GATEWAY_TOKEN: requiredValue.optional(),
     MARKET_QUOTE_CLIENT_ID: requiredValue.optional(),
     MARKET_QUOTE_CLIENT_SECRET: requiredValue.optional(),
+    TOSS_API_EGRESS_IP: z
+      .ipv4()
+      .refine(isPublicAddress, "Use the public IPv4 of the Toss gateway.")
+      .optional(),
     VERCEL_BRANCH_URL: requiredValue.optional(),
     VERCEL_ENV: z.enum(["production", "preview", "development"]).optional(),
     VERCEL_PROJECT_ID: requiredValue.optional(),
