@@ -21,7 +21,7 @@ export async function liveBrowserHandoff(
   root: string,
   browser: Pick<
     BrowserRetrieveResponse,
-    "session_id" | "browser_live_view_url" | "deleted_at"
+    "session_id" | "browser_live_view_url" | "deleted_at" | "tags"
   >,
   request: z.infer<typeof browserInputRequestSchema>,
   telegram: boolean,
@@ -32,11 +32,12 @@ export async function liveBrowserHandoff(
     throw new Error(
       "No active Live View is available for this browser session."
     );
-  const previewFileId = telegram
-    ? await captureHandoffPreview(browser.session_id, signal).catch(
-        () => undefined
-      )
-    : undefined;
+  const previewFileId =
+    telegram && browser.tags?.private_credential_delivery !== "true"
+      ? await captureHandoffPreview(browser.session_id, signal).catch(
+          () => undefined
+        )
+      : undefined;
   signal.throwIfAborted();
   return taskCompletionSchema.parse({
     status: "awaiting_browser_input",

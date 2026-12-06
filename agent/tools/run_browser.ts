@@ -22,6 +22,7 @@ import {
   taskCompletionSchema,
 } from "@agent/subagents/browser-agent/lib/completion";
 import { browserInputQuestionTitle } from "@shared/browser/live-view";
+import { credentialDeliveryRefSchema } from "@shared/vault/schema";
 
 // Eve's workflow result exposes the failure message without its error code.
 const missingCompletionMessage =
@@ -40,6 +41,11 @@ export default defineWorkflowTool({
     "Execute a bounded browser assignment. A verified browser input handoff asks the user automatically in this conversation and resumes the same worker when they answer. For a user asking to see, open, or control their current browser, set handoff: true and reuse its taskId when known. This opens Live View without asking the worker to act. Pass taskId to continue an idle worker. The completion schema is supplied automatically.",
   inputSchema: z.object({
     message: z.string().min(1),
+    credential_delivery_request_id: credentialDeliveryRefSchema.shape.requestId
+      .optional()
+      .describe(
+        "For an assignment to save an issuer credential in Motive, bind the request returned by vault_credential_delivery. The workflow verifies storage before reporting completion."
+      ),
     handoff: z
       .boolean()
       .optional()
@@ -61,6 +67,7 @@ export default defineWorkflowTool({
       .parse(z.toJSONSchema(taskCompletionSchema));
     /* oxlint-disable eslint/no-await-in-loop -- A serve task handles its calls one at a time, in order. */
     let initialCallId: string | undefined;
+    let boundCredentialRequest: string | undefined;
     for (;;) {
       const { input, abortSignal, callId } = await receive();
       const actor = ctx.session.auth.current ?? ctx.session.auth.initiator;
@@ -73,6 +80,16 @@ export default defineWorkflowTool({
         continue;
       }
       try {
+        if (
+          boundCredentialRequest &&
+          input.credential_delivery_request_id &&
+          input.credential_delivery_request_id !== boundCredentialRequest
+        ) {
+          ctx.reply(
+            failure("다른 키 발급 요청은 새 브라우저 작업에서 시작해 주세요.")
+          );
+          continue;
+        }
         const options = {
           outputSchema,
           signal: abortSignal,
@@ -104,14 +121,31 @@ export default defineWorkflowTool({
           }
           continue;
         }
+        const requestId =
+          input.credential_delivery_request_id ?? boundCredentialRequest;
+        if (requestId && !(await validCredentialRequestStep(ctx, requestId))) {
+          ctx.reply(
+            failure(
+              "이 사용자의 유효한 금고 저장 요청을 확인할 수 없어 키 발급을 시작하지 않았어요."
+            )
+          );
+          continue;
+        }
+        boundCredentialRequest = requestId;
         initialCallId ??= callId;
+        const deliveryContext = requestId
+          ? `\n\nPrivate credential delivery for this assignment: ${requestId}. Follow the worker's issued-credential procedure for this request.`
+          : "";
         let message = input.message;
         let triedHandoff = false;
         for (;;) {
           abortSignal.throwIfAborted();
           let result: AgentMessageResult;
           try {
-            const response = await worker.send(message, options);
+            const response = await worker.send(
+              message + deliveryContext,
+              options
+            );
             result = await response.result();
             abortSignal.throwIfAborted();
             if (
@@ -155,6 +189,7 @@ export default defineWorkflowTool({
           let handoff = completion.browserInput;
           if (
             !handoff &&
+            !requestId &&
             completion.status === "failure" &&
             !triedHandoff &&
             isMotiveChatChannel(ctx.channel.kind) &&
@@ -173,7 +208,29 @@ export default defineWorkflowTool({
             handoff = offered?.browserInput;
           }
           if (!handoff) {
-            ctx.reply(completion);
+            if (
+              requestId &&
+              (completion.status === "success" ||
+                completion.status === "failure")
+            ) {
+              const storage = await finalizeCredentialStep(ctx, requestId);
+              abortSignal.throwIfAborted();
+              if (storage.status !== "stored") {
+                ctx.reply({
+                  ...failure("이번 요청의 금고 저장이 확인되지 않았어요."),
+                  browserOutcome: completion.message,
+                  credentialStorage: storage,
+                });
+              } else {
+                ctx.reply({
+                  ...completion,
+                  images: [],
+                  credentialStorage: storage,
+                });
+              }
+            } else {
+              ctx.reply(completion);
+            }
             break;
           }
           const next =
@@ -201,6 +258,51 @@ export default defineWorkflowTool({
 
 function failure(message: string) {
   return { images: [], message, status: "failure" };
+}
+
+async function validCredentialRequestStep(
+  ctx: WorkflowServeContext,
+  requestId: string
+) {
+  "use step";
+  const { scopeFromPrincipal } = await import("@agent/lib/principal-scope");
+  const { resolveModeValue } = await import("@agent/lib/mode");
+  const { validateWorkerCredentialRequest } =
+    await import("@db/services/vault");
+  const principal = ctx.session.auth.current ?? ctx.session.auth.initiator;
+  if (
+    principal?.principalType !== "user" ||
+    !resolveModeValue(ctx, { interactive: true })
+  )
+    return false;
+  try {
+    await validateWorkerCredentialRequest(
+      scopeFromPrincipal(principal),
+      requestId
+    );
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function finalizeCredentialStep(
+  ctx: WorkflowServeContext,
+  requestId: string
+) {
+  "use step";
+  const { scopeFromPrincipal } = await import("@agent/lib/principal-scope");
+  const { checkCredentialDelivery } = await import("@db/services/vault");
+  const principal = ctx.session.auth.current ?? ctx.session.auth.initiator;
+  if (principal?.principalType !== "user")
+    return { status: "unconfirmed" as const };
+  try {
+    const scope = scopeFromPrincipal(principal);
+    const receipt = await checkCredentialDelivery(scope, requestId);
+    return { status: receipt.status, service: receipt.service };
+  } catch {
+    return { status: "unconfirmed" as const };
+  }
 }
 
 async function askForBrowserInput(

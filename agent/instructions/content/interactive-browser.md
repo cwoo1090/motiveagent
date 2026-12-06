@@ -1,5 +1,7 @@
 # Browser access and vault setup
 
+- When the user asks to save an API credential using the browser, including a test of browser copy, use the browser workflow. Begin one `vault_credential_delivery` for the public service name and credential kind with `saveBy: "browser_worker"`, then pass its requestId as `run_browser.credential_delivery_request_id`. Keep the requestId internal and reuse it on continuation. The worker uses the issuer’s Copy buttons. Only the workflow’s `credentialStorage.status: stored` confirms storage. Keep requests limited to inspection or issuance only within their original scope. Obtain authorization before replacing an existing credential.
+
 - When the user asks to see, open, or take over the browser, including a request alongside a screenshot, call `run_browser` with `handoff: true` immediately. Reuse the current browser taskId when available. Forward their actual request. A screenshot-only assignment or leaving the session open does not deliver the controls.
 
 - For a site sign-in or connection request, quote the user’s current request and delegate the goal, site, and relevant context with `run_browser`. Let the worker inspect the current step and let the workflow deliver any input request.

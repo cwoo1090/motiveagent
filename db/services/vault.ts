@@ -9,6 +9,9 @@ import { and, desc, eq, sql } from "drizzle-orm";
 import { z } from "zod";
 import {
   apiKeyRotationHint,
+  credentialDeliveryRefSchema,
+  credentialDeliverySetupSchema,
+  issuedCredentialSchema,
   loginAccountHint,
   parsePaymentCardSecret,
   parseLoginVaultPayload,
@@ -99,6 +102,218 @@ export async function saveVaultItem(
   input: VaultCreateItem
 ) {
   await saveVaultItems(scope, [input]);
+}
+
+const deliveryRequest = credentialDeliverySetupSchema.extend({
+  issuanceId: z.uuid(),
+  expiresAt: z.int().positive(),
+});
+
+// Use a distinct AAD from stored items. Only the issuing owner and workspace
+// can resolve this reference, including the internal issuance ID.
+function deliveryContext(scope: AccessScope) {
+  return `credential-delivery/v1/${scope.userId}`;
+}
+
+export async function beginCredentialDelivery(
+  scope: AccessScope,
+  setup: z.input<typeof credentialDeliverySetupSchema>
+) {
+  const { secretEncryptionKey } = await getInstallationSecrets();
+  requirePrivateApiKeyEncryption(secretEncryptionKey);
+  const request = deliveryRequest.parse({
+    ...setup,
+    issuanceId: randomUUID(),
+    expiresAt: Date.now() + 60 * 60_000,
+  });
+  const requestId = encryptVaultSecret(
+    scope,
+    deliveryContext(scope),
+    JSON.stringify(request),
+    secretEncryptionKey
+  );
+  return { requestId, service: request.service, expiresAt: request.expiresAt };
+}
+
+async function resolveCredentialDelivery(
+  scope: AccessScope,
+  requestId: string
+) {
+  const { secretEncryptionKey } = await getInstallationSecrets();
+  requirePrivateApiKeyEncryption(secretEncryptionKey);
+  try {
+    credentialDeliveryRefSchema.parse({ requestId });
+    const payload = decryptVaultSecret(
+      scope,
+      deliveryContext(scope),
+      requestId,
+      secretEncryptionKey
+    );
+    return deliveryRequest.parse(JSON.parse(payload));
+  } catch {
+    throw new Error("Invalid credential delivery request.");
+  }
+}
+
+export async function validateWorkerCredentialRequest(
+  scope: AccessScope,
+  requestId: string
+) {
+  const request = await resolveCredentialDelivery(scope, requestId);
+  if (request.saveBy !== "browser_worker" || request.expiresAt <= Date.now())
+    throw new Error("An active worker credential delivery is required.");
+  return request.credentialKind;
+}
+
+function issuanceDigest(
+  scope: AccessScope,
+  service: string,
+  issuanceId: string
+) {
+  return createHash("sha256")
+    .update(
+      JSON.stringify([
+        "issued",
+        scope.workspaceId,
+        service,
+        issuanceId.toLowerCase(),
+      ])
+    )
+    .digest("hex");
+}
+
+export async function checkCredentialDelivery(
+  scope: AccessScope,
+  requestId: string
+) {
+  const { service, issuanceId, expiresAt } = await resolveCredentialDelivery(
+    scope,
+    requestId
+  );
+  const digest = issuanceDigest(scope, service, issuanceId);
+  const committed = await committedIssuance(db, scope, digest);
+  if (committed?.value)
+    return { status: "stored" as const, service, handle: `issued-${digest}` };
+  if (committed) return { status: "removed" as const, service };
+  return {
+    status:
+      expiresAt <= Date.now() ? ("expired" as const) : ("not_stored" as const),
+    service,
+  };
+}
+
+export async function storeBrowserCredentialDelivery(
+  scope: AccessScope,
+  requestId: string,
+  credential: z.input<typeof issuedCredentialSchema>["credential"]
+) {
+  const request = await resolveCredentialDelivery(scope, requestId);
+  if (
+    request.saveBy !== "browser_worker" ||
+    request.expiresAt <= Date.now() ||
+    credential.kind !== request.credentialKind
+  )
+    throw new Error("This request cannot accept the copied credential.");
+  const { secretEncryptionKey } = await getInstallationSecrets();
+  const record = issuedRecord(
+    scope,
+    {
+      issuanceId: request.issuanceId,
+      service: request.service,
+      credential,
+    },
+    secretEncryptionKey
+  );
+  await ensureScope(scope);
+  return db.transaction((tx) =>
+    commitIssuedRecord(tx, scope, record, secretEncryptionKey)
+  );
+}
+
+type VaultTransaction = Parameters<Parameters<typeof db.transaction>[0]>[0];
+
+function issuedRecord(
+  scope: AccessScope,
+  input: z.input<typeof issuedCredentialSchema>,
+  encryptionKey: string
+) {
+  const parsed = issuedCredentialSchema.safeParse(input);
+  if (!parsed.success) throw new Error("Invalid issued credential.");
+  const { credential, issuanceId, service } = parsed.data;
+  const digest = issuanceDigest(scope, service, issuanceId);
+  const id = `issued-${digest}`;
+  const secret = JSON.stringify({ version: 1, ...credential });
+  return {
+    service,
+    digest,
+    encryptedValue: encryptVaultSecret(scope, id, secret, encryptionKey),
+  };
+}
+
+async function committedIssuance(
+  tx: Pick<VaultTransaction, "select">,
+  scope: AccessScope,
+  digest: string
+) {
+  const [item] = await tx
+    .select({ value: encryptedSecrets.encryptedValue })
+    .from(vaultEnrollments)
+    .leftJoin(
+      vaultItems,
+      and(
+        eq(vaultItems.workspaceId, vaultEnrollments.workspaceId),
+        eq(vaultItems.id, `issued-${digest}`)
+      )
+    )
+    .leftJoin(
+      encryptedSecrets,
+      and(
+        eq(encryptedSecrets.workspaceId, vaultItems.workspaceId),
+        eq(encryptedSecrets.id, vaultItems.id),
+        eq(encryptedSecrets.namespace, "vault")
+      )
+    )
+    .where(
+      and(
+        eq(vaultEnrollments.id, digest.slice(0, 32)),
+        eq(vaultEnrollments.workspaceId, scope.workspaceId)
+      )
+    );
+  return item;
+}
+
+async function commitIssuedRecord(
+  tx: VaultTransaction,
+  scope: AccessScope,
+  { service, digest, encryptedValue }: ReturnType<typeof issuedRecord>,
+  encryptionKey: string
+) {
+  const id = `issued-${digest}`;
+  const workspaceId = scope.workspaceId;
+  const stored = await writeVaultRecords(
+    tx,
+    scope,
+    [
+      {
+        item: { id, workspaceId, kind: "token", label: service, account: "" },
+        secret: { id, workspaceId, namespace: "vault", encryptedValue },
+      },
+    ],
+    digest.slice(0, 32)
+  );
+  if (!stored) {
+    // Replaying a delivery after deletion must not resurrect it or report it saved.
+    const existing = await committedIssuance(tx, scope, digest);
+    if (
+      !existing?.value ||
+      decryptVaultSecret(scope, id, existing.value, encryptionKey) !==
+        decryptVaultSecret(scope, id, encryptedValue, encryptionKey)
+    )
+      throw new Error(
+        "This issuance receipt no longer matches a stored credential."
+      );
+  }
+  return { status: "stored" as const, service, handle: id };
 }
 
 // The root agent only needs to know whether this service already has a key.
@@ -270,20 +485,33 @@ export async function saveVaultItems(
       },
     };
   });
-  await db.transaction(async (tx) => {
-    if (enrollmentId) {
-      const claimed = await tx
-        .insert(vaultEnrollments)
-        .values({ workspaceId: scope.workspaceId, id: enrollmentId })
-        .onConflictDoNothing()
-        .returning({ id: vaultEnrollments.id });
-      if (!claimed.length) return;
-    }
-    await tx
-      .insert(encryptedSecrets)
-      .values(records.map((record) => record.secret));
-    await tx.insert(vaultItems).values(records.map((record) => record.item));
-  });
+  await db.transaction((tx) =>
+    writeVaultRecords(tx, scope, records, enrollmentId)
+  );
+}
+
+async function writeVaultRecords(
+  tx: VaultTransaction,
+  scope: AccessScope,
+  records: {
+    item: typeof vaultItems.$inferInsert;
+    secret: typeof encryptedSecrets.$inferInsert;
+  }[],
+  enrollmentId?: string
+) {
+  if (enrollmentId) {
+    const claimed = await tx
+      .insert(vaultEnrollments)
+      .values({ workspaceId: scope.workspaceId, id: enrollmentId })
+      .onConflictDoNothing()
+      .returning({ id: vaultEnrollments.id });
+    if (!claimed.length) return false;
+  }
+  await tx
+    .insert(encryptedSecrets)
+    .values(records.map((record) => record.secret));
+  await tx.insert(vaultItems).values(records.map((record) => record.item));
+  return true;
 }
 
 export async function readVaultSecret(scope: AccessScope, id: string) {

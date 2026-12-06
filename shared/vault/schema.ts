@@ -29,6 +29,46 @@ const apiKeyServiceSchema = z
 export const apiKeyValueSchema = z.string().min(1).max(4096).regex(/^\S+$/u);
 export const apiKeyRotationHint = "교체 필요";
 
+export const issuedCredentialSchema = z
+  .strictObject({
+    issuanceId: z.uuid(),
+    service: apiKeyServiceSchema,
+    credential: z.discriminatedUnion("kind", [
+      z.strictObject({ kind: z.literal("api_key"), value: apiKeyValueSchema }),
+      z.strictObject({
+        kind: z.literal("client_credentials"),
+        client_id: apiKeyValueSchema,
+        client_secret: apiKeyValueSchema,
+      }),
+    ]),
+  })
+  .refine(
+    ({ service, credential }) => {
+      const values =
+        credential.kind === "api_key"
+          ? [credential.value]
+          : [credential.client_id, credential.client_secret];
+      return values.every((value) => !service.includes(value));
+    },
+    { path: ["service"], message: "Use a public service name." }
+  );
+
+export const credentialDeliverySetupSchema = z.strictObject({
+  service: apiKeyServiceSchema,
+  saveBy: z.literal("browser_worker").optional(),
+  credentialKind: z.union([
+    issuedCredentialSchema.shape.credential.options[0].shape.kind,
+    issuedCredentialSchema.shape.credential.options[1].shape.kind,
+  ]),
+});
+
+export const credentialDeliveryRefSchema = z.strictObject({
+  requestId: z
+    .string()
+    .max(1024)
+    .regex(/^v1\.[\w-]{16}\.[\w-]{22}\.[\w-]+$/u),
+});
+
 const vaultItemSchema = z.object({
   account: z.string(),
   createdAt: z.string(),
