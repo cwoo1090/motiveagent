@@ -1,3 +1,8 @@
+import {
+  connectionLookupSchema,
+  connectionReadSchema,
+  credentialService,
+} from "./lookup";
 import creditCardType from "credit-card-type";
 import { z } from "zod";
 
@@ -28,6 +33,35 @@ const apiKeyServiceSchema = z
   .refine((name) => !/[\w-]{24,}/u.test(name), "Enter only the service name.");
 export const apiKeyValueSchema = z.string().min(1).max(4096).regex(/^\S+$/u);
 export const apiKeyRotationHint = "교체 필요";
+
+export const issuedCredentialSchema = z
+  .strictObject({
+    issuanceId: z.uuid(),
+    service: apiKeyServiceSchema,
+    credential: z.discriminatedUnion("kind", [
+      z.strictObject({ kind: z.literal("api_key"), value: apiKeyValueSchema }),
+      z.strictObject({
+        kind: z.literal("client_credentials"),
+        client_id: apiKeyValueSchema,
+        client_secret: apiKeyValueSchema,
+      }),
+    ]),
+  })
+  .refine(
+    ({ service, credential }) => {
+      const values =
+        credential.kind === "api_key"
+          ? [credential.value]
+          : [credential.client_id, credential.client_secret];
+      return values.every((value) => !service.includes(value));
+    },
+    { path: ["service"], message: "Use a public service name." }
+  );
+
+export const credentialKindSchema = z.union([
+  issuedCredentialSchema.shape.credential.options[0].shape.kind,
+  issuedCredentialSchema.shape.credential.options[1].shape.kind,
+]);
 
 const vaultItemSchema = z.object({
   account: z.string(),
@@ -285,7 +319,66 @@ export type VaultCreateItem = z.infer<typeof vaultCreateItemSchema>;
 export type VaultImportItems = z.infer<typeof vaultImportItemsSchema>;
 export type VaultItem = z.infer<typeof vaultItemSchema>;
 export type VaultItemKind = z.infer<typeof vaultItemKindSchema>;
-export type VaultSetupRequest = z.infer<typeof vaultSetupRequestSchema>;
+export const existingCredentialSetupSchema = z.strictObject({
+  kind: z.literal("credential"),
+  lookup: connectionLookupSchema.optional(),
+  chatCredentialId: z.uuid().optional(),
+  target: z.literal("vault"),
+  label: issuedCredentialSchema.shape.service,
+  credentialKind: credentialKindSchema,
+});
+
+const existingCredentialFormSchema = existingCredentialSetupSchema.extend({
+  unordered: z.literal(true).optional(),
+  issuanceId: z.uuid(),
+  savedId: z.string().min(1).max(128).optional(),
+});
+
+export const vaultEnrollmentFormSchema = z.union([
+  existingCredentialFormSchema,
+  vaultSetupRequestSchema,
+]);
+export type VaultSetupRequest = z.infer<typeof vaultEnrollmentFormSchema>;
+
+export const credentialSubmissionSchema = z.strictObject({
+  form: existingCredentialFormSchema,
+  swap: z.boolean().optional(),
+  credential: issuedCredentialSchema.shape.credential.optional(),
+});
+
+export const credentialVerificationSchema = z.object({
+  status: z.enum([
+    "authenticated",
+    "rejected",
+    "ip_blocked",
+    "stored_only",
+    "unavailable",
+    "unsupported",
+  ]),
+  checkedAt: z.iso.datetime(),
+  read: connectionReadSchema.optional(),
+});
+export type CredentialVerification = z.infer<
+  typeof credentialVerificationSchema
+>;
+
+export function usesTossCredentialAuth(service: string) {
+  return credentialService(service)?.name === "토스증권";
+}
+
+export function verificationMessage({ status, read }: CredentialVerification) {
+  if (read) return [read.summary, read.next].filter(Boolean).join("\n\n");
+  return {
+    authenticated: "저장된 키로 서비스 인증에 성공했어요.",
+    stored_only: "요청하신 대로 키를 보관했어요.",
+    rejected:
+      "서비스가 저장된 키로 인증을 거절했어요. 키와 시크릿을 확인해 주세요.",
+    ip_blocked:
+      "서비스가 호출 IP를 허용하지 않았어요. 허용 IP 설정을 확인해 주세요.",
+    unavailable: "지금은 서비스 인증 결과를 확인할 수 없어요.",
+    unsupported: "이 서비스의 자동 인증 확인은 아직 지원하지 않아요.",
+  }[status];
+}
 
 export function serializeLoginVaultPayload(
   input: z.input<typeof loginVaultPayloadSchema>
@@ -376,7 +469,23 @@ export function parseVaultSetupSearchParams(
     target: firstQueryValue(query.setup),
   };
 
-  return vaultSetupRequestSchema.safeParse(
+  if (input.kind === "credential") {
+    const rawLookup = firstQueryValue(query.lookup);
+    const lookup =
+      rawLookup === undefined
+        ? undefined
+        : (parseSerializedPayload(connectionLookupSchema, rawLookup) ?? null);
+    return existingCredentialFormSchema.safeParse({
+      ...input,
+      issuanceId: firstQueryValue(query.request),
+      savedId: firstQueryValue(query.saved),
+      credentialKind: firstQueryValue(query.credential_kind),
+      lookup,
+      chatCredentialId: firstQueryValue(query.chat_credential),
+      unordered: firstQueryValue(query.unordered) === "1" ? true : undefined,
+    });
+  }
+  return vaultEnrollmentFormSchema.safeParse(
     identifierType === undefined && origin === undefined
       ? input
       : { ...input, identifierType, origin }
@@ -390,6 +499,16 @@ export function createVaultSetupUrl(
   const url = new URL("/vault", baseUrl);
   url.searchParams.set("setup", request.target);
   url.searchParams.set("kind", request.kind);
+  if (request.kind === "credential") {
+    url.searchParams.set("request", request.issuanceId);
+    url.searchParams.set("credential_kind", request.credentialKind);
+    if (request.lookup)
+      url.searchParams.set("lookup", JSON.stringify(request.lookup));
+    if (request.unordered) url.searchParams.set("unordered", "1");
+    if (request.chatCredentialId)
+      url.searchParams.set("chat_credential", request.chatCredentialId);
+    if (request.savedId) url.searchParams.set("saved", request.savedId);
+  }
   if (request.kind === "login") {
     url.searchParams.set("identifier_type", request.identifierType);
     url.searchParams.set("origin", request.origin);

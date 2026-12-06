@@ -9,7 +9,10 @@ import {
   PromptInputTextarea,
   PromptInputTools,
 } from "@web/components/ai-elements/prompt-input";
-import { messageContent } from "../../../_lib/message-input";
+import {
+  messageContent,
+  privateMessageInput,
+} from "../../../_lib/message-input";
 import { api } from "@web/trpc/client";
 import { Button } from "@web/components/ui/button";
 import type { ChatAgent } from "../chat-agent";
@@ -56,9 +59,12 @@ export function ChatInput({
     } else if (latestVisibleFindingId) {
       clientContext = { latestVisibleFindingId };
     }
-    await agent.send(messageContent(message), {
-      clientContext,
-    });
+    await agent.send(
+      messageContent(await privateMessageInput(message, sessionId)),
+      {
+        clientContext,
+      }
+    );
     if (replyTo) onClearReply?.();
   };
 

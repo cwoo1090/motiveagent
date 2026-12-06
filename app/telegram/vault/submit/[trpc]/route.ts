@@ -1,9 +1,14 @@
+import { isDeepStrictEqual } from "node:util";
 import { initTRPC, TRPCError } from "@trpc/server";
 import { fetchRequestHandler } from "@trpc/server/adapters/fetch";
+import { sendVaultReceipt } from "../../receipt";
+import { submitExistingCredential } from "@db/services/vault/connections";
 import { replaceExposedApiKey, saveVaultItems } from "@db/services/vault";
 import { isInvitedTelegramUser } from "@db/services/telegram-invitations";
 import { applicationOrigin } from "@shared/environment/origin";
 import {
+  credentialSubmissionSchema,
+  verificationMessage,
   parseLoginVaultPayload,
   vaultCreateItemSchema,
   vaultImportItemsSchema,
@@ -28,6 +33,37 @@ const t = initTRPC
   });
 const enrollment = t.router({
   vault: {
+    connectExisting: t.procedure
+      .input(credentialSubmissionSchema)
+      .mutation(async ({ ctx, input }) => {
+        if (
+          ctx.form === "import" ||
+          ctx.form.kind !== "credential" ||
+          !isDeepStrictEqual(ctx.form, input.form)
+        )
+          throw new TRPCError({ code: "FORBIDDEN" });
+        // Only the owner-bound signed form selects the service, credential and request.
+        const receipt = await submitExistingCredential(ctx.scope, {
+          form: ctx.form,
+          credential: input.credential,
+          ...(input.swap !== undefined && { swap: input.swap }),
+        });
+        if (ctx.reply) {
+          await sendVaultReceipt(
+            ctx.scope,
+            ctx.id,
+            ctx.reply,
+            ctx.form.label +
+              " 키가 금고에 저장되어 있어요. " +
+              verificationMessage(receipt)
+          ).catch(() => {
+            console.warn(
+              "Telegram vault verification receipt was not delivered."
+            );
+          });
+        }
+        return receipt;
+      }),
     create: t.procedure
       .input(vaultCreateItemSchema)
       .mutation(async ({ ctx, input }) => {
@@ -80,7 +116,12 @@ export async function POST(request: Request) {
   );
   if (!auth) return new Response(null, { status: 403 });
   const path = new URL(request.url).pathname;
-  const operation = auth.form === "import" ? "import" : "create";
+  const operation =
+    auth.form === "import"
+      ? "import"
+      : auth.form.kind === "credential"
+        ? "connectExisting"
+        : "create";
   if (
     path !== "/telegram/vault/submit/vault." + operation ||
     !(await isInvitedTelegramUser(auth.scope.userId.slice("telegram:".length)))

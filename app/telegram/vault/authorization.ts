@@ -42,6 +42,7 @@ export function authorizeVaultSubmission(request: string, initData: string) {
     if (!user.success || String(user.data.id) !== form.owner) return null;
     return {
       id: form.id,
+      reply: form.reply,
       replaceTokenId: form.replaceTokenId,
       scope: accessScopeForUser(`telegram:${form.owner}`),
       form: form.form,

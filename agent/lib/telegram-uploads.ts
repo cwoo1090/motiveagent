@@ -1,3 +1,9 @@
+import { telegramConversationForMessage } from "@db/services/telegram-conversations";
+import { stagePastedCredential } from "@db/services/vault";
+import { isInvitedTelegramUser } from "@db/services/telegram-invitations";
+import { accessScopeForUser } from "@shared/identity/access-scope";
+import { pastedCredential } from "@shared/vault/chat-credential";
+import { credentialService } from "@shared/vault/lookup";
 import type { TelegramMessage } from "eve/channels/telegram";
 import { extname } from "node:path";
 import { z } from "zod";
@@ -63,7 +69,8 @@ export function verifiedTelegramEnvelope(body: string) {
       if (
         quoted &&
         [quoted.text, quoted.caption].some(
-          (value) => value && telegramApiKeyInput(value)
+          (value) =>
+            value && (telegramApiKeyInput(value) ?? pastedCredential(value))
         )
       ) {
         message[field] = undefined;
@@ -81,6 +88,58 @@ export function verifiedTelegramEnvelope(body: string) {
     );
   }
   return JSON.stringify(update.data);
+}
+
+// Run only after Telegram webhook authentication, before Eve persists the incoming turn.
+export async function privateTelegramEnvelope(body: string) {
+  const update = envelope.safeParse(JSON.parse(body)).data;
+  const message = update?.message;
+  if (!message) return body;
+  const address = z
+    .object({
+      from: z.object({
+        id: z.int().positive(),
+        is_bot: z.literal(false).optional(),
+      }),
+      chat: z.object({ id: z.int().positive(), type: z.literal("private") }),
+      message_id: z.int().positive(),
+    })
+    .safeParse(message).data;
+  if (!address || address.from.id !== address.chat.id) return body;
+  const key = z.string().safeParse(message.text).success ? "text" : "caption";
+  const raw = z.string().safeParse(message[key]).data;
+  if (!raw || !pastedCredential(raw)) return body;
+  const legacy = telegramApiKeyInput(raw);
+  if (
+    legacy?.kind === "key" &&
+    legacy.service &&
+    !credentialService(legacy.service)
+  )
+    return body;
+  const owner = String(address.chat.id);
+  if (!(await isInvitedTelegramUser(owner))) return "{}";
+  try {
+    const scope = accessScopeForUser("telegram:" + owner);
+    const topic =
+      z.int().positive().safeParse(message.message_thread_id).data ?? 0;
+    const start = await telegramConversationForMessage(
+      scope,
+      topic,
+      address.message_id
+    );
+    message[key] = await stagePastedCredential(
+      scope,
+      raw,
+      "telegram:" + String(address.message_id),
+      ["telegram", topic, start ?? 0].join("/")
+    );
+  } catch {
+    message[key] =
+      "비공개 입력을 보관하지 못했습니다. 현재 서비스의 보안 입력 폼을 열어 주세요.";
+  }
+  delete message.entities;
+  delete message.caption_entities;
+  return JSON.stringify(update);
 }
 
 export function rejectedTelegramUpload(

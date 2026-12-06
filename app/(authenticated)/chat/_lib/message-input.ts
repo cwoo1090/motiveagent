@@ -1,3 +1,4 @@
+import { pastedCredential } from "@shared/vault/chat-credential";
 import type { MessageContent, MessagePart } from "eve/client";
 import type { PromptInputMessage } from "@web/components/ai-elements/prompt-input";
 
@@ -22,4 +23,16 @@ export function chatTitle(message: PromptInputMessage) {
   const text = message.text.trim();
   if (text) return text.slice(0, 240);
   return message.files[0]?.filename?.slice(0, 240) ?? "New chat";
+}
+
+export async function privateMessageInput(
+  message: PromptInputMessage,
+  sessionId?: string
+) {
+  if (!pastedCredential(message.text)) return message;
+  const { receivePrivateInput } = await import("./private-input");
+  return {
+    ...message,
+    text: await receivePrivateInput(message.text, sessionId),
+  };
 }

@@ -99,6 +99,7 @@ describe("authored mode capability matrix", () => {
       "gmail-update",
       "personal_info__update",
       "react_to_message",
+      "read_connected_service",
       "request_vault_import",
       "request_vault_setup",
       "schedules-answer",

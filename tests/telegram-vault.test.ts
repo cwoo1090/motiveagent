@@ -1,4 +1,4 @@
-import { createHmac } from "node:crypto";
+import { createHmac, randomUUID } from "node:crypto";
 import { z } from "zod";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { accessScopeForUser } from "@shared/identity/access-scope";
@@ -6,16 +6,30 @@ import { toolContextFor } from "@tests/helpers/tool-context";
 import { serializeLoginVaultPayload } from "@shared/vault/schema";
 import { isInvitedTelegramUser } from "@db/services/telegram-invitations";
 import type {
+  prepareExistingCredential,
+  submitExistingCredential,
+} from "@db/services/vault/connections";
+import type { telegramConversationForMessage } from "@db/services/telegram-conversations";
+import type { sendVaultReceipt } from "@app/telegram/vault/receipt";
+import type {
+  stagePastedCredential,
   findVaultApiKey,
   replaceExposedApiKey,
   saveVaultItems,
 } from "@db/services/vault";
 
+const stage = vi.hoisted(() => vi.fn<typeof stagePastedCredential>());
+vi.mock("@db/services/telegram-conversations", () => ({
+  telegramConversationForMessage: vi
+    .fn<typeof telegramConversationForMessage>()
+    .mockResolvedValue(3),
+}));
 const save = vi.hoisted(() => vi.fn<typeof saveVaultItems>());
 const findKey = vi.hoisted(() => vi.fn<typeof findVaultApiKey>());
 const replaceKey = vi.hoisted(() => vi.fn<typeof replaceExposedApiKey>());
 
 vi.mock("@db/services/vault", () => ({
+  stagePastedCredential: stage,
   saveVaultItems: save,
   findVaultApiKey: findKey,
   replaceExposedApiKey: replaceKey,
@@ -25,6 +39,15 @@ vi.mock(import("@db/services/telegram-invitations"), () => ({
     .fn<typeof isInvitedTelegramUser>()
     .mockResolvedValue(true),
 }));
+
+const connect = vi.hoisted(() => vi.fn<typeof submitExistingCredential>());
+const prepare = vi.hoisted(() => vi.fn<typeof prepareExistingCredential>());
+const announce = vi.hoisted(() => vi.fn<typeof sendVaultReceipt>());
+vi.mock("@db/services/vault/connections", () => ({
+  prepareExistingCredential: prepare,
+  submitExistingCredential: connect,
+}));
+vi.mock("@app/telegram/vault/receipt", () => ({ sendVaultReceipt: announce }));
 
 const botToken = "123:test_token_for_telegram";
 const userId = "125987";
@@ -99,6 +122,38 @@ describe("Telegram Mini App vault enrollment", () => {
       JSON.parse(verifiedTelegramEnvelope(JSON.stringify(update)))
     ).toEqual({ message: { text: "교체할게" } });
   });
+  it("passes the prior conversation an opaque input reference and strips resubmitted quotes", async () => {
+    const { privateTelegramEnvelope, verifiedTelegramEnvelope } =
+      await import("@agent/lib/telegram-uploads");
+    const { telegramApiKeyInput } = await import("@agent/lib/telegram/api-key");
+    const raw =
+      "이 키로 내 요청 이어가줘\nclient_id=fixture_ID123456789\nclient_secret=fixture_Secret987654321";
+    const expected =
+      "이 키로 내 요청 이어가줘\n[Private credential received: chatCredentialId=" +
+      randomUUID() +
+      ", credentialKind=client_credentials. Values withheld.]";
+    const msg = {
+      message_id: 9,
+      message_thread_id: 7,
+      from: { id: 123, is_bot: false },
+      chat: { type: "private", id: 123 },
+      text: raw,
+      reply_to_message: { text: raw },
+    };
+    stage.mockResolvedValueOnce(expected);
+    const sanitized = await privateTelegramEnvelope(
+      verifiedTelegramEnvelope(JSON.stringify({ message: msg }))
+    );
+    expect(sanitized).not.toContain("fixture_");
+    expect(sanitized).not.toContain("reply_to_message");
+    expect(stage).toHaveBeenCalledWith(
+      accessScopeForUser("telegram:123"),
+      raw,
+      "telegram:9",
+      "telegram/7/3"
+    );
+    expect(telegramApiKeyInput(expected)).toBeUndefined();
+  });
   it("checks for the task's service key and binds creation and replacement to the signed recipient", async () => {
     const { tools, app, links } = await installation();
     const ctx = toolContextFor({
@@ -162,6 +217,84 @@ describe("Telegram Mini App vault enrollment", () => {
       status: "already_saved",
     });
     expect(findKey).toHaveBeenCalledWith(scope, "Example");
+  });
+  it("offers the existing-key form in chat and accepts only the signed owner's matching submission", async () => {
+    const { tools, links, app } = await installation();
+    const setup = {
+      kind: "credential",
+      label: "토스증권",
+      credentialKind: "client_credentials",
+      target: "vault",
+    } as const;
+    const form = { ...setup, issuanceId: randomUUID() };
+    prepare.mockResolvedValueOnce({ form });
+    const ctx = toolContextFor({
+      auth: {
+        current: {
+          principalType: "user",
+          principalId: scope.userId,
+          authenticator: "telegram-pilot",
+          attributes: {
+            workspaceId: scope.workspaceId,
+            telegramMessageId: "123",
+            telegramTopicId: "45",
+          },
+        },
+        initiator: null,
+      },
+    });
+    const link = await tools.requestVaultSetup.execute(setup, ctx);
+    if (!("url" in link) || !link.url)
+      throw new Error("Expected an enrollment link");
+    const reply = `토스증권에 발급된 키가 있어요. [기존 키로 연결](${link.url})에서 클라이언트 ID와 시크릿을 입력해 주세요. 시크릿을 찾을 수 없다면 ‘재발급’이라고 답해 주세요.`;
+    const { telegramText } = await import("@agent/lib/telegram/text");
+    const bubbles = telegramText(reply);
+    expect(bubbles).toHaveLength(1);
+    expect(bubbles[0]?.text).toMatch(/기존 키로 연결.*재발급/u);
+    expect(links.telegramVaultButtonUrl(reply, userId)).toBe(link.url);
+    const ticket = new URL(link.url).searchParams.get("request") ?? "";
+    const credential = {
+      kind: "client_credentials",
+      client_id: "synthetic-id",
+      client_secret: "synthetic-secret",
+    } as const;
+    const submit = (owner: string, proposed = form) =>
+      app.POST(
+        new Request(origin + "/telegram/vault/submit/vault.connectExisting", {
+          method: "POST",
+          headers: {
+            origin,
+            "content-type": "application/json",
+            "x-motive-vault-request": ticket,
+            "x-telegram-init-data": signedLaunch(owner),
+          },
+          body: JSON.stringify({ form: proposed, credential }),
+        })
+      );
+    expect((await submit("999")).status).toBe(403);
+    expect(
+      (await submit(userId, { ...form, issuanceId: randomUUID() })).status
+    ).toBe(403);
+    expect(connect).not.toHaveBeenCalled();
+    const receipt = {
+      status: "authenticated",
+      checkedAt: instant.toISOString(),
+    } as const;
+    connect.mockResolvedValueOnce(receipt);
+    announce.mockResolvedValueOnce(undefined);
+    const response = await submit(userId);
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({ result: { data: receipt } });
+    expect(connect).toHaveBeenCalledExactlyOnceWith(scope, {
+      form,
+      credential,
+    });
+    expect(announce).toHaveBeenCalledExactlyOnceWith(
+      scope,
+      links.readTelegramVaultRequest(ticket)?.id,
+      { messageId: "123", topicId: "45" },
+      expect.stringContaining("인증에 성공")
+    );
   });
   it("submits a real signed launch for one user's approved operation only", async () => {
     const { tools, app, links } = await installation();

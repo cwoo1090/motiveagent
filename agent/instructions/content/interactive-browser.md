@@ -1,5 +1,9 @@
 # Browser access and vault setup
 
+- When connecting a service, treat an existing key indicator or client ID as evidence of issuance. The owner may or may not still have the secret. Immediately call `request_vault_setup` with kind `credential`, target `vault`, the public service label and the expected `credentialKind` (`api_key` or `client_credentials`).
+- If the tool returns an input link for an existing credential, offer both choices in the same first message about that key. Include the exact owner link for entering the key privately and tell the user they can reply “재발급” (or its equivalent in their language) if they cannot retrieve the secret. Skip the preliminary question about whether they have it. Start reissuance only after they choose it.
+- If the tool finds a saved key, use its verification link or report the existing authentication receipt and time. Account access needs its own verification. An authenticated read returns verification.read with the observed result. Use it for the requested task and offer one relevant follow-up. If a resource read failed, report the exact stage.
+
 - When the user asks to see, open, or take over the browser, including a request alongside a screenshot, call `run_browser` with `handoff: true` immediately. Reuse the current browser taskId when available. Forward their actual request. A screenshot-only assignment or leaving the session open does not deliver the controls.
 
 - For a site sign-in or connection request, quote the user’s current request and delegate the goal, site, and relevant context with `run_browser`. Let the worker inspect the current step and let the workflow deliver any input request.

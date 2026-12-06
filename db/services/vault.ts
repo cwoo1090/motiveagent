@@ -1,3 +1,8 @@
+import { sameCredentialService } from "@shared/vault/lookup";
+import {
+  pastedCredential,
+  chatCredentialSchema,
+} from "@shared/vault/chat-credential";
 import {
   createCipheriv,
   createDecipheriv,
@@ -5,10 +10,12 @@ import {
   randomBytes,
   randomUUID,
 } from "node:crypto";
-import { and, desc, eq, sql } from "drizzle-orm";
+import { and, desc, eq, lte, sql } from "drizzle-orm";
 import { z } from "zod";
 import {
   apiKeyRotationHint,
+  credentialKindSchema,
+  issuedCredentialSchema,
   loginAccountHint,
   parsePaymentCardSecret,
   parseLoginVaultPayload,
@@ -17,7 +24,13 @@ import {
   type VaultCreateItem,
 } from "@shared/vault/schema";
 import type { AccessScope } from "@shared/identity/access-scope";
-import { db, encryptedSecrets, vaultEnrollments, vaultItems } from "@db";
+import {
+  db,
+  encryptedSecrets,
+  pendingVaultCredentials,
+  vaultEnrollments,
+  vaultItems,
+} from "@db";
 import {
   deleteEncryptedSecret,
   readEncryptedSecret,
@@ -101,8 +114,336 @@ export async function saveVaultItem(
   await saveVaultItems(scope, [input]);
 }
 
-// The root agent only needs to know whether this service already has a key.
-export async function findVaultApiKey(scope: AccessScope, service: string) {
+function issuanceDigest(
+  scope: AccessScope,
+  service: string,
+  issuanceId: string
+) {
+  return createHash("sha256")
+    .update(
+      JSON.stringify([
+        "issued",
+        scope.workspaceId,
+        service,
+        issuanceId.toLowerCase(),
+      ])
+    )
+    .digest("hex");
+}
+
+// Connectors call this with an issuance result delivered to the server. The
+// receipt is safe to relay to the agent once the database transaction commits.
+export async function saveIssuedCredential(
+  scope: AccessScope,
+  input: z.input<typeof issuedCredentialSchema>
+) {
+  const { secretEncryptionKey } = await getInstallationSecrets();
+  requirePrivateApiKeyEncryption(secretEncryptionKey);
+  const record = issuedRecord(scope, input, secretEncryptionKey);
+  await ensureScope(scope);
+  return db.transaction((tx) =>
+    commitIssuedRecord(tx, scope, record, secretEncryptionKey)
+  );
+}
+
+type VaultTransaction = Parameters<Parameters<typeof db.transaction>[0]>[0];
+
+function issuedRecord(
+  scope: AccessScope,
+  input: z.input<typeof issuedCredentialSchema>,
+  encryptionKey: string
+) {
+  const parsed = issuedCredentialSchema.safeParse(input);
+  if (!parsed.success) throw new Error("Invalid issued credential.");
+  const { credential, issuanceId, service } = parsed.data;
+  const digest = issuanceDigest(scope, service, issuanceId);
+  const id = `issued-${digest}`;
+  const secret = JSON.stringify({ version: 1, ...credential });
+  return {
+    service,
+    digest,
+    encryptedValue: encryptVaultSecret(scope, id, secret, encryptionKey),
+  };
+}
+
+async function committedIssuance(
+  tx: VaultTransaction,
+  scope: AccessScope,
+  digest: string
+) {
+  const [item] = await tx
+    .select({ value: encryptedSecrets.encryptedValue })
+    .from(vaultEnrollments)
+    .leftJoin(
+      vaultItems,
+      and(
+        eq(vaultItems.workspaceId, vaultEnrollments.workspaceId),
+        eq(vaultItems.id, `issued-${digest}`)
+      )
+    )
+    .leftJoin(
+      encryptedSecrets,
+      and(
+        eq(encryptedSecrets.workspaceId, vaultItems.workspaceId),
+        eq(encryptedSecrets.id, vaultItems.id),
+        eq(encryptedSecrets.namespace, "vault")
+      )
+    )
+    .where(
+      and(
+        eq(vaultEnrollments.id, digest.slice(0, 32)),
+        eq(vaultEnrollments.workspaceId, scope.workspaceId)
+      )
+    );
+  return item;
+}
+
+async function commitIssuedRecord(
+  tx: VaultTransaction,
+  scope: AccessScope,
+  { service, digest, encryptedValue }: ReturnType<typeof issuedRecord>,
+  encryptionKey: string
+) {
+  const id = `issued-${digest}`;
+  const workspaceId = scope.workspaceId;
+  const stored = await writeVaultRecords(
+    tx,
+    scope,
+    [
+      {
+        item: { id, workspaceId, kind: "token", label: service, account: "" },
+        secret: { id, workspaceId, namespace: "vault", encryptedValue },
+      },
+    ],
+    digest.slice(0, 32)
+  );
+  if (!stored) {
+    // Replaying a delivery after deletion must not resurrect it or report it saved.
+    const existing = await committedIssuance(tx, scope, digest);
+    if (
+      !existing?.value ||
+      decryptVaultSecret(scope, id, existing.value, encryptionKey) !==
+        decryptVaultSecret(scope, id, encryptedValue, encryptionKey)
+    )
+      throw new Error(
+        "This issuance receipt no longer matches a stored credential."
+      );
+  }
+  return { status: "stored" as const, service, handle: id };
+}
+
+const pastedBundle = z.object({
+  value: chatCredentialSchema,
+  service: z.string().optional(),
+  unordered: z.boolean(),
+  conversation: z.string().optional(),
+});
+
+const usedChatInput = z.object({
+  savedId: z.string(),
+  kind: credentialKindSchema,
+  service: z.string(),
+  conversation: z.string().optional(),
+});
+
+export async function stagePastedCredential(
+  scope: AccessScope,
+  text: string,
+  sourceId: string,
+  conversation?: string
+) {
+  const parsed = pastedCredential(text);
+  if (!parsed) return text;
+  if (parsed.kind === "ambiguous")
+    return "입력된 비공개 값들의 역할을 판별할 수 없습니다. 현재 서비스에 맞는 보안 입력 폼을 사용해 주세요.";
+  if (parsed.kind === "discard")
+    return "사용자가 자격증명 보관을 원하지 않아 비공개 값을 제외했습니다.";
+  const digest = createHash("sha256")
+    .update(JSON.stringify(["chat-credential", scope.workspaceId, sourceId]))
+    .digest("hex")
+    .slice(0, 32);
+  const id =
+    digest.slice(0, 8) +
+    "-" +
+    digest.slice(8, 12) +
+    "-4" +
+    digest.slice(13, 16) +
+    "-8" +
+    digest.slice(17, 20) +
+    "-" +
+    digest.slice(20);
+  const { secretEncryptionKey } = await getInstallationSecrets();
+  requirePrivateApiKeyEncryption(secretEncryptionKey);
+  const payload = pastedBundle.parse({ ...parsed, conversation });
+  await ensureScope(scope);
+  await db.transaction(async (tx) => {
+    await tx
+      .delete(pendingVaultCredentials)
+      .where(lte(pendingVaultCredentials.expiresAt, new Date()));
+    await tx
+      .insert(pendingVaultCredentials)
+      .values({
+        issuanceId: id,
+        workspaceId: scope.workspaceId,
+        expiresAt: new Date(Date.now() + 30 * 60_000),
+        encryptedValue: encryptVaultSecret(
+          scope,
+          "chat-input/" + id,
+          JSON.stringify(payload),
+          secretEncryptionKey
+        ),
+      })
+      .onConflictDoNothing();
+  });
+  return [
+    parsed.remainder,
+    `[Private credential received: chatCredentialId=${id}, credentialKind=${parsed.value.kind}${parsed.service ? ", issuer=" + parsed.service : ""}. Values withheld.]`,
+  ].join("\n");
+}
+
+export async function readPastedCredential(
+  scope: AccessScope,
+  id: string,
+  conversation?: string
+) {
+  const [row] = await db
+    .select()
+    .from(pendingVaultCredentials)
+    .where(
+      and(
+        eq(pendingVaultCredentials.issuanceId, id),
+        eq(pendingVaultCredentials.workspaceId, scope.workspaceId)
+      )
+    );
+  if (!row || row.expiresAt <= new Date())
+    throw new Error(
+      "The private input expired. Use the saved key or open a new Vault form."
+    );
+  const { secretEncryptionKey } = await getInstallationSecrets();
+  const bundle = z
+    .union([usedChatInput, pastedBundle])
+    .parse(
+      JSON.parse(
+        decryptVaultSecret(
+          scope,
+          "chat-input/" + id,
+          row.encryptedValue,
+          secretEncryptionKey
+        )
+      )
+    );
+  if (bundle.conversation && bundle.conversation !== conversation)
+    throw new Error("This private input belongs to a different conversation.");
+  if ("savedId" in bundle) return bundle;
+  return {
+    kind: bundle.value.kind,
+    service: bundle.service,
+    unordered: bundle.unordered,
+  };
+}
+
+export async function savePastedCredential(
+  scope: AccessScope,
+  id: string,
+  service: string,
+  kind: z.infer<typeof issuedCredentialSchema>["credential"]["kind"],
+  swap?: boolean
+) {
+  const { secretEncryptionKey } = await getInstallationSecrets();
+  const digest = issuanceDigest(scope, service, id);
+  return db.transaction(async (tx) => {
+    // A retried delivery cannot bind the same private input to a second issuer,
+    // even after its temporary row expires or a caller retries concurrently.
+    const bindingId = createHash("sha256")
+      .update("chat-issuer/" + scope.workspaceId + "/" + id)
+      .digest("hex")
+      .slice(0, 32);
+    const [claim] = await tx
+      .insert(vaultEnrollments)
+      .values({ id: bindingId, workspaceId: scope.workspaceId })
+      .onConflictDoNothing()
+      .returning({ id: vaultEnrollments.id });
+    if (!claim) {
+      if ((await committedIssuance(tx, scope, digest))?.value)
+        return "issued-" + digest;
+      throw new Error("The private input was already used.");
+    }
+    const filter = and(
+      eq(pendingVaultCredentials.workspaceId, scope.workspaceId),
+      eq(pendingVaultCredentials.issuanceId, id)
+    );
+    const [row] = await tx
+      .select()
+      .from(pendingVaultCredentials)
+      .where(filter)
+      .for("update");
+    if (!row) {
+      if ((await committedIssuance(tx, scope, digest))?.value)
+        return "issued-" + digest;
+      throw new Error("The private input is no longer available.");
+    }
+    if (row.expiresAt <= new Date())
+      throw new Error("The private input expired.");
+    const bundle = pastedBundle.parse(
+      JSON.parse(
+        decryptVaultSecret(
+          scope,
+          "chat-input/" + id,
+          row.encryptedValue,
+          secretEncryptionKey
+        )
+      )
+    );
+    if (
+      (bundle.service && !sameCredentialService(bundle.service, service)) ||
+      bundle.value.kind !== kind ||
+      (bundle.unordered && swap === undefined) ||
+      (!bundle.unordered && swap)
+    )
+      throw new Error("The private input does not match this connection.");
+    const credential =
+      bundle.value.kind === "client_credentials" && swap
+        ? {
+            ...bundle.value,
+            client_id: bundle.value.client_secret,
+            client_secret: bundle.value.client_id,
+          }
+        : bundle.value;
+    const receipt = await commitIssuedRecord(
+      tx,
+      scope,
+      issuedRecord(
+        scope,
+        { issuanceId: id, service, credential },
+        secretEncryptionKey
+      ),
+      secretEncryptionKey
+    );
+    await tx
+      .update(pendingVaultCredentials)
+      .set({
+        encryptedValue: encryptVaultSecret(
+          scope,
+          "chat-input/" + id,
+          JSON.stringify({
+            savedId: receipt.handle,
+            service,
+            kind,
+            conversation: bundle.conversation,
+          }),
+          secretEncryptionKey
+        ),
+      })
+      .where(filter);
+    return receipt.handle;
+  });
+}
+
+export async function findVaultApiKey(
+  scope: AccessScope,
+  service: string,
+  id?: string
+) {
   const [item] = await db
     .select({ id: vaultItems.id, hint: vaultItems.account })
     .from(vaultItems)
@@ -118,6 +459,7 @@ export async function findVaultApiKey(scope: AccessScope, service: string) {
       and(
         eq(vaultItems.workspaceId, scope.workspaceId),
         eq(vaultItems.kind, "token"),
+        id === undefined ? undefined : eq(vaultItems.id, id),
         sql`lower(${vaultItems.label}) = lower(${service})`
       )
     )
@@ -243,12 +585,23 @@ export async function saveVaultItems(
   inputs: VaultCreateItem[],
   enrollmentId?: string
 ) {
+  await insertVaultItems(
+    scope,
+    inputs.map((input) => ({ id: randomUUID(), input })),
+    enrollmentId
+  );
+}
+
+async function insertVaultItems(
+  scope: AccessScope,
+  items: { id: string; input: VaultCreateItem }[],
+  enrollmentId?: string
+) {
   await ensureScope(scope);
   const { secretEncryptionKey } = await getInstallationSecrets();
-  if (inputs.some((item) => item.kind === "token"))
+  if (items.some(({ input }) => input.kind === "token"))
     requirePrivateApiKeyEncryption(secretEncryptionKey);
-  const records = inputs.map((input) => {
-    const id = randomUUID();
+  const records = items.map(({ id, input }) => {
     return {
       item: {
         id,
@@ -270,20 +623,33 @@ export async function saveVaultItems(
       },
     };
   });
-  await db.transaction(async (tx) => {
-    if (enrollmentId) {
-      const claimed = await tx
-        .insert(vaultEnrollments)
-        .values({ workspaceId: scope.workspaceId, id: enrollmentId })
-        .onConflictDoNothing()
-        .returning({ id: vaultEnrollments.id });
-      if (!claimed.length) return;
-    }
-    await tx
-      .insert(encryptedSecrets)
-      .values(records.map((record) => record.secret));
-    await tx.insert(vaultItems).values(records.map((record) => record.item));
-  });
+  return db.transaction((tx) =>
+    writeVaultRecords(tx, scope, records, enrollmentId)
+  );
+}
+
+async function writeVaultRecords(
+  tx: VaultTransaction,
+  scope: AccessScope,
+  records: {
+    item: typeof vaultItems.$inferInsert;
+    secret: typeof encryptedSecrets.$inferInsert;
+  }[],
+  enrollmentId?: string
+) {
+  if (enrollmentId) {
+    const claimed = await tx
+      .insert(vaultEnrollments)
+      .values({ workspaceId: scope.workspaceId, id: enrollmentId })
+      .onConflictDoNothing()
+      .returning({ id: vaultEnrollments.id });
+    if (!claimed.length) return false;
+  }
+  await tx
+    .insert(encryptedSecrets)
+    .values(records.map((record) => record.secret));
+  await tx.insert(vaultItems).values(records.map((record) => record.item));
+  return true;
 }
 
 export async function readVaultSecret(scope: AccessScope, id: string) {
@@ -328,7 +694,7 @@ function requirePrivateApiKeyEncryption(key: string) {
     );
 }
 
-function encryptVaultSecret(
+export function encryptVaultSecret(
   scope: AccessScope,
   id: string,
   value: string,
@@ -353,7 +719,7 @@ function encryptVaultSecret(
   ].join(".");
 }
 
-function decryptVaultSecret(
+export function decryptVaultSecret(
   scope: AccessScope,
   id: string,
   value: string,

@@ -6,6 +6,7 @@ import { useState, useSyncExternalStore } from "react";
 import { AddressForm } from "@web/components/vault/address";
 import { CardForm } from "@web/components/vault/card";
 import { ContactForm } from "@web/components/vault/contact";
+import { ExistingCredentialForm } from "@web/components/vault/existing-credential";
 import { ApiKeyForm } from "@web/components/vault/api-key";
 import { LoginForm } from "@web/components/vault/login";
 import { ChromeImportPanel } from "@web/components/vault/import";
@@ -108,13 +109,18 @@ export function VaultEnrollment({
             <>
               <DialogHeader>
                 <DialogTitle>
-                  {form.kind === "token"
-                    ? replacing
-                      ? "API 키 교체"
-                      : "API 키 등록"
-                    : `Add ${form.kind === "payment" ? "card" : form.kind}`}
+                  {form.kind === "credential"
+                    ? form.label + " 기존 키 연결"
+                    : form.kind === "token"
+                      ? replacing
+                        ? "API 키 교체"
+                        : "API 키 등록"
+                      : `Add ${form.kind === "payment" ? "card" : form.kind}`}
                 </DialogTitle>
               </DialogHeader>
+              {form.kind === "credential" && (
+                <ExistingCredentialForm key={form.issuanceId} form={form} />
+              )}
               {form.kind === "token" && (
                 <ApiKeyForm
                   service={form.label}

@@ -1,3 +1,4 @@
+import { credentialFormats } from "@shared/vault/chat-credential";
 import { z } from "zod";
 import type { TelegramHandle, TelegramMessage } from "eve/channels/telegram";
 import { saveExposedApiKey } from "@db/services/vault";
@@ -11,15 +12,6 @@ import {
 
 // Recognize credentials at ingress, before a Telegram message becomes an Eve turn.
 // Service names in replies and unencrypted metadata come only from this table or a signed form.
-const formats = [
-  ["Telegram", /\b\d{6,16}:[A-Za-z0-9_-]{35}(?![A-Za-z0-9_-])/gu],
-  ["GitHub", /\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})/gu],
-  ["Anthropic", /\bsk-ant-[A-Za-z0-9_-]{16,}/gu],
-  ["OpenRouter", /\bsk-or-v1-[A-Za-z0-9_-]{16,}/gu],
-  ["OpenAI", /\bsk-(?!(?:ant-|or-v1-))[A-Za-z0-9_-]{16,}/gu],
-  ["Google", /\bAIza[A-Za-z0-9_-]{35}/gu],
-  ["Stripe", /\b(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,}/gu],
-] as const;
 const assignment =
   /(?:api[ _-]*(?:key|키)|에이피아이\s*키)(?:는|은|가|이)?\s*([:=]|\s)\s*["'`]?([^\s"'`<>]+)/giu;
 const opaque = /^[A-Za-z0-9_.+=~/-]{20,}$/u;
@@ -33,7 +25,7 @@ const replyKeyboard = z.object({
 
 export function telegramApiKeyInput(text: string, requestedService?: string) {
   const matches = new Map<string, string>();
-  for (const [service, format] of formats) {
+  for (const [service, format] of credentialFormats) {
     for (const [key] of text.matchAll(format)) matches.set(key, service);
   }
   for (const match of text.matchAll(assignment)) {

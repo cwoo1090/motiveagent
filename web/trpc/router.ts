@@ -1,3 +1,4 @@
+import { submitExistingCredential } from "@db/services/vault/connections";
 import { gateway } from "ai";
 import { TRPCError } from "@trpc/server";
 import { revokeToken, startAuthorization } from "@vercel/connect";
@@ -26,6 +27,7 @@ import {
 } from "@shared/google-workspace/connection";
 import { userProfileSchema } from "@shared/user-profile/schema";
 import {
+  credentialSubmissionSchema,
   vaultCreateItemSchema,
   vaultImportItemsSchema,
 } from "@shared/vault/schema";
@@ -112,6 +114,9 @@ export const appRouter = createTRPCRouter({
       ),
   },
   vault: {
+    connectExisting: protectedProcedure
+      .input(credentialSubmissionSchema)
+      .mutation(({ ctx, input }) => submitExistingCredential(ctx.scope, input)),
     create: protectedProcedure
       .input(vaultCreateItemSchema)
       .mutation(({ ctx, input }) => saveVaultItem(ctx.scope, input)),

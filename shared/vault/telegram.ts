@@ -2,7 +2,19 @@ import { createHmac, randomUUID, timingSafeEqual } from "node:crypto";
 import { z } from "zod";
 import { readTelegramPilotEnv } from "@shared/environment";
 import { applicationOrigin } from "@shared/environment/origin";
-import { vaultSetupRequestSchema, type VaultSetupRequest } from "./schema";
+import { vaultEnrollmentFormSchema, type VaultSetupRequest } from "./schema";
+
+export const telegramVaultReplySchema = z.object({
+  messageId: z.string().regex(/^[1-9]\d{0,15}$/u),
+  topicId: z
+    .string()
+    .regex(/^\d{1,16}$/u)
+    .optional(),
+  conversationStart: z
+    .string()
+    .regex(/^\d{1,16}$/u)
+    .optional(),
+});
 
 const enrollment = z.strictObject({
   id: z.uuid(),
@@ -11,8 +23,9 @@ const enrollment = z.strictObject({
     .string()
     .regex(/^exposed-[a-f0-9]{64}$/u)
     .optional(),
+  reply: telegramVaultReplySchema.optional(),
   expires: z.int().positive(),
-  form: z.union([z.literal("import"), vaultSetupRequestSchema]),
+  form: z.union([z.literal("import"), vaultEnrollmentFormSchema]),
 });
 
 function signedRequest(payload: string, botToken: string) {
@@ -37,7 +50,8 @@ function vaultOrigin() {
 export function telegramVaultUrl(
   owner: string,
   form: VaultSetupRequest | "import",
-  replaceTokenId?: string
+  replaceTokenId?: string,
+  reply?: z.infer<typeof telegramVaultReplySchema>
 ) {
   const token = readTelegramPilotEnv().TELEGRAM_BOT_TOKEN;
   if (!token) return undefined;
@@ -48,6 +62,7 @@ export function telegramVaultUrl(
     owner,
     form,
     replaceTokenId,
+    reply,
     expires: Math.floor(Date.now() / 1000) + 3600,
   });
   const payload = Buffer.from(JSON.stringify(data)).toString("base64url");

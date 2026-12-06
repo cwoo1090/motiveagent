@@ -12,7 +12,11 @@ import {
   PromptInputTextarea,
   PromptInputTools,
 } from "@web/components/ai-elements/prompt-input";
-import { chatTitle, messageContent } from "../../_lib/message-input";
+import {
+  chatTitle,
+  messageContent,
+  privateMessageInput,
+} from "../../_lib/message-input";
 import { TypingIndicator } from "../../_components/typing-indicator";
 import { api } from "@web/trpc/client";
 
@@ -51,9 +55,10 @@ export function NewChat() {
     }
     isSubmitting.current = true;
     setShowTyping(true);
-    pendingTitle.current = chatTitle(message);
     try {
-      await agent.send(messageContent(message));
+      const prepared = await privateMessageInput(message);
+      pendingTitle.current = chatTitle(prepared);
+      await agent.send(messageContent(prepared));
     } finally {
       isSubmitting.current = false;
       setShowTyping(false);

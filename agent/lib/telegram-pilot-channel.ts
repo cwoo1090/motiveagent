@@ -14,6 +14,7 @@ import {
   rejectedTelegramUpload,
   telegramUploadPolicy,
   verifiedTelegramEnvelope,
+  privateTelegramEnvelope,
 } from "./telegram-uploads";
 import { trace } from "@opentelemetry/api";
 import { defaultTelegramAuth, telegramChannel } from "eve/channels/telegram";
@@ -106,7 +107,7 @@ const channel = telegramChannel({
               return false;
             // Normalize media while retaining the signed button update for authorizeCallback.
             try {
-              return verifiedTelegramEnvelope(body);
+              return privateTelegramEnvelope(verifiedTelegramEnvelope(body));
             } catch {
               return "{}";
             }

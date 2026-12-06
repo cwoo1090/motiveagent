@@ -1,3 +1,4 @@
+import { connectionRequestContext } from "@agent/lib/vault/context";
 import { canPrepareComparisonImage } from "@agent/lib/comparison-image/selection";
 import { defineDynamic, type DynamicContext } from "eve/instructions";
 import { activeTurn, conversation, deliveries } from "eve/events";
@@ -93,9 +94,11 @@ export default defineDynamic((context) => {
     );
   }
   const previousMessageTime = previousUserMessageAt(context);
+  const connection = connectionRequestContext(context);
   return resolveModeInstructions(context, {
     interactive: [
       interactiveInstructions,
+      ...(connection ? [connection.instructions] : []),
       ...(context.channel.kind === "channel:linq"
         ? [
             "Use profile__save_memory for stable user facts and preferences in this conversation.",

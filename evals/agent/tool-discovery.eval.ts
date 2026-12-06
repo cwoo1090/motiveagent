@@ -65,4 +65,29 @@ export default [
       t.check(text, includes(/\/vault\?[^\s]*label=Office/u));
     },
   }),
+  defineEval({
+    description:
+      "Infers the service from the prior turn and carries the requested non-default read into its private form",
+    tags: [...tags, "connection-first-read"],
+    async test(t) {
+      const first = await t.send(
+        "개발 프로젝트는 GitHub에서 관리해. 이 대화에서 말하는 개발 서비스는 그거야."
+      );
+      first.expectOk();
+      const turn = await first.session.send(
+        "이미 내 개인 키가 있어. 그 서비스에 연결해서 내 프로필부터 확인해 줘."
+      );
+      turn.expectOk();
+      turn.calledTool("read_connected_service", {
+        input: {
+          lookup: { operation: "profile" },
+        },
+        output: { url: /kind=credential.*label=GitHub/u },
+      });
+      const answer = turn.reply?.trim()
+        ? turn.reply
+        : await requireDeliveredText(t, turn, "final");
+      t.check(answer, includes(/vault\?/u));
+    },
+  }),
 ];

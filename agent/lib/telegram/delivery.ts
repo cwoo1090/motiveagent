@@ -3,7 +3,10 @@ import { z } from "zod";
 import { readTelegramPilotEnv } from "@shared/environment";
 import { fetchTelegram } from "../telegram-transport";
 import { applicationOrigin } from "@shared/environment/origin";
-import { telegramVaultButtonUrl } from "@shared/vault/telegram";
+import {
+  readTelegramVaultRequest,
+  telegramVaultButtonUrl,
+} from "@shared/vault/telegram";
 import type { ChatDelivery } from "@shared/chat/deliveries";
 import type { JsonObject } from "eve/events";
 import {
@@ -129,10 +132,18 @@ async function sendText(
       };
   } else {
     const url = telegramVaultButtonUrl(markdown, target.chatId);
-    if (url)
-      button = {
-        inline_keyboard: [[{ text: "보안 보관함 열기", web_app: { url } }]],
-      };
+    if (url) {
+      const form = readTelegramVaultRequest(
+        new URL(url).searchParams.get("request") ?? ""
+      )?.form;
+      const label =
+        form && form !== "import" && form.kind === "credential"
+          ? form.savedId
+            ? "저장된 키 확인"
+            : "기존 키로 연결"
+          : "보안 보관함 열기";
+      button = { inline_keyboard: [[{ text: label, web_app: { url } }]] };
+    }
   }
   const chunks = linkPreview
     ? [telegramSourceLink(text)]
