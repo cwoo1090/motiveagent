@@ -63,6 +63,19 @@ export const credentialKindSchema = z.union([
   issuedCredentialSchema.shape.credential.options[1].shape.kind,
 ]);
 
+export const credentialDeliverySetupSchema = z.strictObject({
+  service: apiKeyServiceSchema,
+  saveBy: z.literal("browser_worker").optional(),
+  credentialKind: credentialKindSchema,
+});
+
+export const credentialDeliveryRefSchema = z.strictObject({
+  requestId: z
+    .string()
+    .max(1024)
+    .regex(/^v1\.[\w-]{16}\.[\w-]{22}\.[\w-]+$/u),
+});
+
 const vaultItemSchema = z.object({
   account: z.string(),
   createdAt: z.string(),

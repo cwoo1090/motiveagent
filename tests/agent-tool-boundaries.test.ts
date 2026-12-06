@@ -93,6 +93,7 @@ describe("root and worker capability boundaries", () => {
       "bash.ts",
       "capture_browser_image.ts",
       "computer_action.ts",
+      "copy_credential_to_vault.ts",
       "fill_from_link.ts",
       "fill_from_vault.ts",
       "list_vault.ts",

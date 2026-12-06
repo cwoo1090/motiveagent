@@ -2,6 +2,7 @@ import { blockedBrowserChoice } from "../lib/dialog/repetition";
 import { readBrowserDecision } from "../lib/dialog/decision";
 import { appApprovalInstruction } from "@agent/lib/browser-app-approval";
 import { liveBrowserHandoff } from "../lib/live-handoff";
+import { credentialDeliveryBrowserTags } from "../lib/credential-delivery";
 import { createHash } from "node:crypto";
 import { ConflictError, NotFoundError } from "@onkernel/sdk";
 import type {
@@ -21,6 +22,8 @@ import {
   withBrowserProfileWriteLock,
 } from "@db/services/browsers";
 import { recordBrowserTraceDomains } from "@db/services/browser-traces";
+import { validateWorkerCredentialRequest } from "@db/services/vault";
+import { credentialDeliveryRefSchema } from "@shared/vault/schema";
 import { kernel } from "@agent/subagents/browser-agent/lib/kernel";
 import {
   isPublicResearchWorker,
@@ -104,6 +107,12 @@ const inputSchema = z.object({
     "request_input",
   ]),
   browser_input: inputStep.optional(),
+  credential_delivery_request_id: credentialDeliveryRefSchema.shape.requestId
+    .optional()
+    .describe(
+      "For create during credential issuance, use the coordinator's private delivery request ID. This disables provider page telemetry and automatic handoff previews."
+    ),
+
   save_changes: z.boolean().optional(),
   session_id: z.string().optional(),
   start_url: z.url().optional(),
@@ -153,6 +162,16 @@ const manageBrowsers = defineTool({
 
     switch (input.action) {
       case "create": {
+        if (input.credential_delivery_request_id) {
+          if (!interactive || input.save_changes)
+            throw new Error(
+              "Use an interactive read-only browser for private credential delivery."
+            );
+          await validateWorkerCredentialRequest(
+            scope,
+            input.credential_delivery_request_id
+          );
+        }
         if (publicResearch && input.save_changes) {
           throw new Error("Research browsers use a temporary profile.");
         }
@@ -177,7 +196,19 @@ const manageBrowsers = defineTool({
           const options: BrowserCreateParams = {
             start_url: startUrl,
             stealth: !publicResearch,
-            telemetry: { browser: { page: { enabled: true } }, enabled: true },
+            ...(input.credential_delivery_request_id
+              ? {
+                  tags: credentialDeliveryBrowserTags(
+                    input.credential_delivery_request_id
+                  ),
+                  telemetry: { enabled: false },
+                }
+              : {
+                  telemetry: {
+                    browser: { page: { enabled: true } },
+                    enabled: true,
+                  },
+                }),
             timeout_seconds:
               input.timeout_seconds ?? browserTimeoutFloorSeconds,
             viewport: browserViewport(input),

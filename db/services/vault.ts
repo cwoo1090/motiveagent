@@ -15,6 +15,8 @@ import { z } from "zod";
 import {
   apiKeyRotationHint,
   credentialKindSchema,
+  credentialDeliverySetupSchema,
+  credentialDeliveryRefSchema,
   issuedCredentialSchema,
   loginAccountHint,
   parsePaymentCardSecret,
@@ -114,6 +116,67 @@ export async function saveVaultItem(
   await saveVaultItems(scope, [input]);
 }
 
+const deliveryRequest = credentialDeliverySetupSchema.extend({
+  issuanceId: z.uuid(),
+  expiresAt: z.int().positive(),
+});
+
+// Use a distinct AAD from stored items. Only the issuing owner and workspace
+// can resolve this reference, including the internal issuance ID.
+function deliveryContext(scope: AccessScope) {
+  return `credential-delivery/v1/${scope.userId}`;
+}
+
+export async function beginCredentialDelivery(
+  scope: AccessScope,
+  setup: z.input<typeof credentialDeliverySetupSchema>
+) {
+  const { secretEncryptionKey } = await getInstallationSecrets();
+  requirePrivateApiKeyEncryption(secretEncryptionKey);
+  const request = deliveryRequest.parse({
+    ...setup,
+    issuanceId: randomUUID(),
+    expiresAt: Date.now() + 60 * 60_000,
+  });
+  const requestId = encryptVaultSecret(
+    scope,
+    deliveryContext(scope),
+    JSON.stringify(request),
+    secretEncryptionKey
+  );
+  return { requestId, service: request.service, expiresAt: request.expiresAt };
+}
+
+async function resolveCredentialDelivery(
+  scope: AccessScope,
+  requestId: string
+) {
+  const { secretEncryptionKey } = await getInstallationSecrets();
+  requirePrivateApiKeyEncryption(secretEncryptionKey);
+  try {
+    credentialDeliveryRefSchema.parse({ requestId });
+    const payload = decryptVaultSecret(
+      scope,
+      deliveryContext(scope),
+      requestId,
+      secretEncryptionKey
+    );
+    return deliveryRequest.parse(JSON.parse(payload));
+  } catch {
+    throw new Error("Invalid credential delivery request.");
+  }
+}
+
+export async function validateWorkerCredentialRequest(
+  scope: AccessScope,
+  requestId: string
+) {
+  const request = await resolveCredentialDelivery(scope, requestId);
+  if (request.saveBy !== "browser_worker" || request.expiresAt <= Date.now())
+    throw new Error("An active worker credential delivery is required.");
+  return request.credentialKind;
+}
+
 function issuanceDigest(
   scope: AccessScope,
   service: string,
@@ -129,6 +192,54 @@ function issuanceDigest(
       ])
     )
     .digest("hex");
+}
+
+export async function checkCredentialDelivery(
+  scope: AccessScope,
+  requestId: string
+) {
+  const { service, issuanceId, expiresAt } = await resolveCredentialDelivery(
+    scope,
+    requestId
+  );
+  const digest = issuanceDigest(scope, service, issuanceId);
+  const committed = await committedIssuance(db, scope, digest);
+  if (committed?.value)
+    return { status: "stored" as const, service, handle: `issued-${digest}` };
+  if (committed) return { status: "removed" as const, service };
+  return {
+    status:
+      expiresAt <= Date.now() ? ("expired" as const) : ("not_stored" as const),
+    service,
+  };
+}
+
+export async function storeBrowserCredentialDelivery(
+  scope: AccessScope,
+  requestId: string,
+  credential: z.input<typeof issuedCredentialSchema>["credential"]
+) {
+  const request = await resolveCredentialDelivery(scope, requestId);
+  if (
+    request.saveBy !== "browser_worker" ||
+    request.expiresAt <= Date.now() ||
+    credential.kind !== request.credentialKind
+  )
+    throw new Error("This request cannot accept the copied credential.");
+  const { secretEncryptionKey } = await getInstallationSecrets();
+  const record = issuedRecord(
+    scope,
+    {
+      issuanceId: request.issuanceId,
+      service: request.service,
+      credential,
+    },
+    secretEncryptionKey
+  );
+  await ensureScope(scope);
+  return db.transaction((tx) =>
+    commitIssuedRecord(tx, scope, record, secretEncryptionKey)
+  );
 }
 
 // Connectors call this with an issuance result delivered to the server. The
@@ -167,7 +278,7 @@ function issuedRecord(
 }
 
 async function committedIssuance(
-  tx: VaultTransaction,
+  tx: Pick<VaultTransaction, "select">,
   scope: AccessScope,
   digest: string
 ) {

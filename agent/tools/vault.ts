@@ -6,7 +6,11 @@ import { defineDynamic, defineTool, type ToolContext } from "eve/tools";
 import { z } from "zod";
 import { resolveModeValue } from "@agent/lib/mode";
 import { onDemandInChat } from "@agent/lib/chat-tools";
-import { findVaultApiKey } from "@db/services/vault";
+import {
+  beginCredentialDelivery,
+  checkCredentialDelivery,
+  findVaultApiKey,
+} from "@db/services/vault";
 import { connectionRequestContext } from "@agent/lib/vault/context";
 import { prepareExistingCredential } from "@db/services/vault/connections";
 import {
@@ -17,6 +21,8 @@ import { scopeFromPrincipal } from "@agent/lib/principal-scope";
 import { applicationOrigin } from "@shared/environment/origin";
 import {
   issuedCredentialSchema,
+  credentialDeliverySetupSchema,
+  credentialDeliveryRefSchema,
   createVaultSetupUrl,
   apiKeyRotationHint,
   existingCredentialSetupSchema,
@@ -127,6 +133,30 @@ export const requestVaultImport = defineTool({
   },
 });
 
+export const vaultCredentialDelivery = defineTool({
+  description:
+    "Authorize the browser worker to save an API key or Client ID and Client Secret from its issuer's Copy buttons in the authenticated user's Vault. Begin with the public service name and credential kind, set saveBy to browser_worker, and pass the resulting requestId as run_browser.credential_delivery_request_id. Check with the original requestId. Only a stored receipt confirms the save.",
+  inputSchema: z.discriminatedUnion("action", [
+    credentialDeliverySetupSchema.extend({ action: z.literal("begin") }),
+    credentialDeliveryRefSchema.extend({ action: z.literal("check") }),
+  ]),
+  async execute(input, { session }) {
+    const principal = session.auth.current ?? session.auth.initiator;
+    if (session.parent || principal?.principalType !== "user")
+      throw new Error(
+        "Private credential delivery requires an authenticated coordinator."
+      );
+    const scope = scopeFromPrincipal(principal);
+    if (input.action === "check")
+      return checkCredentialDelivery(scope, input.requestId);
+    return beginCredentialDelivery(scope, {
+      service: input.service,
+      credentialKind: input.credentialKind,
+      saveBy: input.saveBy,
+    });
+  },
+});
+
 export const requestVaultSetup = defineTool({
   description:
     "Create a safe link for adding one supported item to the self-hosted vault. For a service connection or a read using a personal key, use kind credential, target vault, the public service label and credentialKind. Infer the service and lookup from the active user task or issuer screen. Pass the chatCredentialId from private input when supplied, never the values. Set lookup to the requested supported read, omit for the default first result, or use unavailable if no operation can answer the request. Supported reads: Toss Securities and Alpaca Paper/Live: holdings (optional symbol, sort and row limit), accounts; GitHub: repositories, profile. Resolve Alpaca paper vs live from the user or ask when ambiguous. Report verification.read from a completed read, or deliver the private link. For a personal API key needed for the user's task, call with kind token and the public service name as label, even when the user did not ask to register a key. In Telegram this checks for an existing key before issuing a link. Other kinds are login (identifierType, exact origin and descriptive label), payment, address, and contact. Never put credentials or private identifiers into tool inputs. Use ordinary non-secret contact details directly when the user supplied them in chat.",
@@ -180,6 +210,10 @@ export default defineDynamic((context) =>
       read_connected_service: connectionRequestContext(context)
         ? readConnectedService
         : onDemandInChat(context, readConnectedService),
+      vault_credential_delivery: onDemandInChat(
+        context,
+        vaultCredentialDelivery
+      ),
       request_vault_import: onDemandInChat(context, requestVaultImport),
       request_vault_setup:
         context.channel.kind === "channel:telegram" ||

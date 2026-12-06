@@ -105,6 +105,7 @@ describe("authored mode capability matrix", () => {
       "schedules-answer",
       "send_message",
       "share_contact",
+      "vault_credential_delivery",
       "watches_create",
       "watches_list",
       "watches_update",
