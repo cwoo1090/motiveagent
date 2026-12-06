@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { decidePersonalReview } from "@agent/lib/personal-review";
+import { decidePersonalReview as reviewBatch } from "@agent/lib/personal-review";
 import { getGatewayModel } from "@db/services/settings";
 import { openRouterHydrogen } from "@shared/chat/models";
 import type * as Environment from "@shared/environment";
@@ -70,6 +70,8 @@ const choice = {
   reason: candidate.reason,
   condition: null,
   differenceFromPrior: null,
+  noteIndexes: [],
+  dreamIndexes: [],
 };
 const api = vi.fn<typeof fetch>();
 beforeEach(() => {
@@ -91,6 +93,12 @@ function answer(content: string) {
   });
 }
 
+async function decidePersonalReview(input: Parameters<typeof reviewBatch>[0]) {
+  const decisions = await reviewBatch(input);
+  expect(decisions).toHaveLength(1);
+  return decisions[0];
+}
+
 function respond(
   fields: {
     action?: string;
@@ -104,7 +112,7 @@ function respond(
   const reply = { ...choice, ...fields };
   const selected = reply.checkPlan;
   if (!selected) {
-    api.mockResolvedValueOnce(answer(JSON.stringify({ choice: reply })));
+    api.mockResolvedValueOnce(answer(JSON.stringify({ choices: [reply] })));
     return;
   }
   const {
@@ -119,7 +127,7 @@ function respond(
   api.mockResolvedValueOnce(
     answer(
       JSON.stringify({
-        choice: { ...reply, checkPlan: { ...observation, followUp: check } },
+        choices: [{ ...reply, checkPlan: { ...observation, followUp: check } }],
       })
     )
   );
@@ -154,6 +162,42 @@ it("anchors an independently proposed check in a delivered exchange without any 
   const routing = await new Response(api.mock.calls[1]?.[1]?.body).text();
   expect(routing).toContain(plan.firstComparison);
   expect(routing).toContain("cash_conversion");
+});
+
+it("returns both independent checks from a single exchange in priority order", async () => {
+  const { kind, cashMeasure, pricingScope, stopRule, followUp, ...first } =
+    plan;
+  const observation = { ...first, followUp: null };
+  const second = {
+    ...choice,
+    question: "공시가 나왔는가?",
+    checkPlan: {
+      ...observation,
+      firstComparison: "공시 접수 여부를 확인한다.",
+    },
+  };
+  api.mockResolvedValueOnce(
+    answer(
+      JSON.stringify({
+        choices: [{ ...choice, checkPlan: observation }, second],
+      })
+    )
+  );
+  const route = {
+    kind,
+    cashMeasure,
+    pricingScope,
+    stopRule,
+    followUpKind: followUp?.kind ?? null,
+  };
+  api
+    .mockResolvedValueOnce(answer(JSON.stringify(route)))
+    .mockResolvedValueOnce(answer(JSON.stringify(route)));
+  const results = await reviewBatch({ scope, context, now });
+  expect(results).toMatchObject([
+    { action: "investigate", question: choice.question },
+    { action: "investigate", question: second.question },
+  ]);
 });
 
 it.each([

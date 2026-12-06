@@ -12,6 +12,8 @@ export interface AgentModeContext {
 }
 
 function agentMode(authenticator: string | undefined) {
+  if (authenticator === "personal-review-worker")
+    return "chat-task-worker" as const;
   if (authenticator === "chat-task-worker") return "chat-task-worker" as const;
   if (authenticator === "scheduled-worker") return "scheduled-worker" as const;
   if (authenticator === "scheduled-result") return "scheduled-report" as const;
@@ -30,7 +32,10 @@ export function isSourceComparison({ session }: AgentModeContext) {
 }
 
 function sessionAgentMode(auth: AgentModeContext["session"]["auth"]) {
-  if (auth.initiator?.authenticator === "chat-task-worker") {
+  if (
+    auth.initiator?.authenticator === "chat-task-worker" ||
+    auth.initiator?.authenticator === "personal-review-worker"
+  ) {
     return "chat-task-worker" as const;
   }
   if (auth.initiator?.authenticator === "scheduled-worker") {

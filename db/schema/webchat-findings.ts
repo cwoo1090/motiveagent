@@ -72,6 +72,15 @@ export const webChatDeliveredTurns = pgTable(
       t.sessionId,
       t.deliveredAt.desc()
     ),
+    index("personal_review_discovery_order").on(
+      t.namespace,
+      t.workspaceId,
+      t.userId,
+      t.scopeKey,
+      t.deliveredAt,
+      t.sessionId,
+      t.turnId
+    ),
     index("webchat_delivered_chart_check")
       .on(t.namespace, t.userId, t.chartCheckAt)
       .where(sql`${t.chartCheckAt} is not null`),

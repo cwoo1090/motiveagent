@@ -442,11 +442,28 @@ unchanged input, and pause after 30 days of inactivity until the next exchange.
 The migration seeds active owners with retained, owned WebChat answers. Other
 owners enroll on their next eligible chat in a deployment with the pilot enabled.
 
+`personal_reviewed_turns` records the outcome for each processed delivery in its
+user and deployment scope. The acknowledgement and candidate decisions commit
+together. A retry or history backfill can reuse a delivery ID even after its
+text has been pruned. A newly delivered ID with an older timestamp still enters
+the queue. Discovery reviews all unread exchanges together when the assembled input fits
+the 64,000-character budget. Larger inputs use chronological prefixes of whole
+exchanges. A truncated structured model response retries a smaller prefix.
+The next scheduler tick picks up any remaining deliveries. A live unfinished exchange
+defers the page. Privacy-excluded receipts and indivisible over-budget inputs
+have separate outcomes. The daily check revisits retained subjects with an
+earlier proposal or targeted wait.
+
+Maintenance protects unreviewed receipts and the original and intervening
+exchanges for active investigations. The migration acknowledges retained
+receipts referenced by earlier decisions. Other retained receipts in an
+eligible enrollment are available for discovery.
+
 `personal_review_runs` records the private decision, the scheduled and actual
 review times, the wake reason, and references to the turns, notes, dream
 revisions and published findings considered. An investigation records a
 question, method, stopping condition and source conversation. Waiting records
-what would justify another look. Each due time can produce one decision.
+what would justify another look. Independent questions from one review share the due time and each get a candidate index in priority order.
 The worker compares the evidence again under the member lock before saving
 and reschedules if it has changed. Forgetting a source note or dream clears
 dependent review history for the scope, including later decisions informed by
@@ -461,8 +478,8 @@ captures excerpts of the original question and the delivered answer. Earlier
 decisions remain readable as historical proposals.
 
 Eligible runs enter the private research queue in the same transaction as the
-review. `research_basis` identifies the retained conversation evidence at
-admission. `research_key` deduplicates a comparison within its owner and
+review. New rows bind `research_basis` to the original delivered exchange.
+Existing jobs recover the original by its owned session, turn, message IDs and excerpts. `research_key` deduplicates a comparison within its owner and
 deployment. `research_available_at` is a UTC instant for acquisition or retry.
 `research_lease_token` identifies an active worker and `research_attempts`
 counts acquisitions. The worker rechecks the current evidence and origin

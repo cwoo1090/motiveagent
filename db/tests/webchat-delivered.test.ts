@@ -388,6 +388,22 @@ it("retains an active legacy source through an unrelated newer cutoff, prunes su
     deliveredAt: new Date(future + i),
   }));
   await recordWebChatDeliveredTurns(namespace, alice, key, "origin", ordinary);
+  expect(
+    await database
+      .select({ id: schema.webChatDeliveredTurns.turnId })
+      .from(schema.webChatDeliveredTurns)
+  ).toHaveLength(33);
+  await database.insert(schema.personalReviewedTurns).values(
+    ordinary.map((r) => ({
+      ...alice,
+      namespace,
+      scopeKey: key,
+      sessionId: "origin",
+      turnId: r.turnId,
+      reviewedAt: new Date(),
+    }))
+  );
+  await recordWebChatDeliveredTurns(namespace, alice, key, "origin", ordinary);
   const kept = await database
     .select({ id: schema.webChatDeliveredTurns.turnId })
     .from(schema.webChatDeliveredTurns);

@@ -2,7 +2,7 @@ import { z } from "zod";
 import type { ReviewResearchResult } from "./review-research";
 
 const statement = z.string().trim().min(1).max(600);
-const origin = z.strictObject({
+const originSchema = z.strictObject({
   sessionId: z.string().min(1),
   turnId: z.string().min(1),
 });
@@ -50,7 +50,7 @@ export type PersonalReviewCheckPlan = z.infer<
 export const personalReviewDecisionSchema = z.discriminatedUnion("action", [
   z.strictObject({
     action: z.literal("investigate"),
-    origin,
+    origin: originSchema,
     reason: statement,
     question: statement,
     method: statement,
@@ -58,16 +58,25 @@ export const personalReviewDecisionSchema = z.discriminatedUnion("action", [
     // Earlier private proposals remain readable. Only new, staged checks
     // are eligible to run autonomously.
     checkPlan: personalReviewCheckPlanSchema.optional(),
+    // During admission these are resolved against the frozen review input and
+    // stored with their revisions in the run's evidence references.
+    supportingMemory: z
+      .strictObject({
+        notes: z.array(z.string().min(1)),
+        dreams: z.array(z.string().min(1)),
+      })
+      .optional(),
   }),
   z.strictObject({
     action: z.literal("wait"),
-    origin: origin.nullable(),
+    origin: originSchema.nullable(),
     reason: statement,
     condition: statement,
   }),
   z.strictObject({
     action: z.literal("close"),
-    origin,
+    question: statement.optional(),
+    origin: originSchema,
     reason: statement,
   }),
 ]);
@@ -75,8 +84,8 @@ export type PersonalReviewDecision = z.infer<
   typeof personalReviewDecisionSchema
 >;
 
-// All collections belong to one authenticated memory scope. Turns and past
-// decisions are newest first. Only these delivered turns may anchor a proposal.
+// All collections belong to one authenticated memory scope. Only the supplied
+// delivered turns may anchor a proposal. Their timestamps give the chronology.
 export interface PersonalReviewContext {
   turns: {
     sessionId: string;
@@ -102,10 +111,66 @@ export interface PersonalReviewContext {
   }[];
   previous: PersonalReviewDecision[];
   research?: {
-    origin: z.infer<typeof origin>;
+    origin: z.infer<typeof originSchema>;
     question: string;
     method: string;
     checkPlan?: PersonalReviewCheckPlan;
     result: ReviewResearchResult;
   }[];
+}
+
+export const personalReviewPromptLimit = 64_000;
+
+export function personalReviewPrompt(
+  {
+    turns,
+    notes,
+    dreams,
+    findings,
+    previous,
+    research = [],
+  }: PersonalReviewContext,
+  now: Date
+) {
+  const sessions = [...new Set(turns.map((turn) => turn.sessionId))];
+  const prior = previous.map(({ origin, ...decision }) =>
+    Object.assign(decision, {
+      unstaged: decision.action === "investigate" && !decision.checkPlan,
+      turn: origin
+        ? turns.findIndex(
+            (turn) =>
+              turn.sessionId === origin.sessionId &&
+              turn.turnId === origin.turnId
+          )
+        : null,
+    })
+  );
+  return JSON.stringify({
+    now: now.toISOString(),
+    turns: turns.map(({ sessionId, deliveredAt, question, answers }) => ({
+      conversation: sessions.indexOf(sessionId),
+      deliveredAt,
+      question,
+      answers,
+    })),
+    findings: findings.map(({ sessionId, deliveredAt, text }) => ({
+      conversation: sessions.indexOf(sessionId),
+      deliveredAt,
+      text,
+    })),
+    notes: notes.map(({ kind, title, body }) => ({ kind, title, body })),
+    dreams: dreams.map(({ openQuestion }) => openQuestion),
+    previous: prior,
+    privateResearch: research.map(({ origin, question, method, result }) => ({
+      turn: turns.findIndex(
+        (turn) =>
+          turn.sessionId === origin.sessionId && turn.turnId === origin.turnId
+      ),
+      question,
+      method,
+      status: result.status,
+      summary: result.summary,
+      limitation: result.limitation,
+    })),
+  });
 }

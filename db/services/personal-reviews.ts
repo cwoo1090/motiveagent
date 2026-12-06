@@ -1,16 +1,20 @@
 import { reviewChannel, telegramReviewEnabled } from "./webchat-pilot";
 import { createHash, randomUUID } from "node:crypto";
-import { and, asc, eq, gt, gte, lt, lte, sql } from "drizzle-orm";
+import { and, asc, eq, gt, gte, lte, sql } from "drizzle-orm";
 import {
   agentSessions,
   chats,
   db,
   personalReviewRuns as runs,
   personalReviewScopes as scopes,
+  personalReviewedTurns,
 } from "@db";
 import type { AccessScope } from "@shared/identity/access-scope";
 import {
   personalReviewDecisionSchema,
+  personalReviewPrompt,
+  personalReviewPromptLimit,
+  type PersonalReviewContext,
   type PersonalReviewDecision,
 } from "@shared/personal-memory/review";
 import {
@@ -20,7 +24,10 @@ import {
 import {
   loadPersonalReviewContext,
   reviewEvidenceRefs,
+  discoveryReceipts,
 } from "./personal-review-context";
+import { mayRetainWebChatText } from "@shared/personal-memory/retention";
+import { pruneReviewedDeliveries } from "./delivered-turn-retention";
 import { admitPersonalReviewResearch } from "./personal-review-research";
 
 const minute = 60_000;
@@ -97,11 +104,12 @@ export async function touchPersonalReview(
 ) {
   // A delayed receipt can arrive after this day's review was completed. Its
   // scheduled instant must be later than that completed run's identity.
-  const dueAt = sql`greatest(${after(activityAt, quietMs).toISOString()}::timestamptz, ${scopes.lastReviewedAt} + interval '30 minutes')`;
+  const latest = sql`greatest(${scopes.lastActivityAt}, ${activityAt.toISOString()}::timestamptz)`;
+  const dueAt = sql`greatest(${latest}, ${scopes.lastReviewedAt}) + interval '30 minutes'`;
   await tx
     .update(scopes)
     .set({
-      lastActivityAt: activityAt,
+      lastActivityAt: latest,
       dueAt,
       availableAt: dueAt,
       reason: "quiet",
@@ -109,11 +117,7 @@ export async function touchPersonalReview(
       attempts: 0,
     })
     .where(
-      and(
-        owner(scopes, scope, scopeKey),
-        eq(scopes.namespace, namespace),
-        lt(scopes.lastActivityAt, activityAt)
-      )
+      and(owner(scopes, scope, scopeKey), eq(scopes.namespace, namespace))
     );
 }
 
@@ -202,13 +206,111 @@ function leased(job: Job, now: Date) {
   );
 }
 
-function fingerprint(
-  value: Awaited<ReturnType<typeof loadPersonalReviewContext>>
+function fitsReview(context: PersonalReviewContext, now: Date) {
+  const prompt = personalReviewPrompt(context, now);
+  return (
+    prompt.length <= personalReviewPromptLimit && mayRetainWebChatText(prompt)
+  );
+}
+
+async function discoveryBatch(
+  tx: PersonalMemoryTransaction,
+  job: Job,
+  now: Date,
+  maxReceipts = Infinity
 ) {
+  // This is database read-ahead. A full probe grows until all unread exchanges
+  // have been included or their assembled reviewer prompt exceeds the budget.
+  let size = Math.min(32, maxReceipts);
+  let unread = await discoveryReceipts(tx, job, size + 1);
+  if (!unread.length) {
+    const prior =
+      job.reason === "periodic"
+        ? await discoveryReceipts(tx, job, 8, true)
+        : [];
+    const context = prior.length
+      ? await loadPersonalReviewContext(tx, job, now, { batch: prior })
+      : null;
+    return {
+      receipts: unread,
+      context: context?.turns.length ? context : null,
+      deferred: Boolean(prior.length && !context),
+      overBudget: false,
+    };
+  }
+
+  let fitting:
+    | { receipts: typeof unread; context: PersonalReviewContext }
+    | undefined;
+  let tooLarge: number | undefined;
+  for (;;) {
+    const receipts = unread.slice(0, size);
+    // oxlint-disable-next-line eslint/no-await-in-loop -- Only the complete context tells us whether to grow or shrink this prefix.
+    const context = await loadPersonalReviewContext(tx, job, now, {
+      batch: receipts,
+    });
+    if (!context)
+      return { receipts, context: null, deferred: true, overBudget: false };
+    if (context.turns.length && fitsReview(context, now)) {
+      fitting = { receipts, context };
+      if (tooLarge === undefined) {
+        if (receipts.length === unread.length || size === maxReceipts)
+          return { ...fitting, deferred: false, overBudget: false };
+        size = Math.min(size * 2, maxReceipts);
+        // oxlint-disable-next-line eslint/no-await-in-loop -- Fetch more keys only after the previous prefix fit.
+        unread = await discoveryReceipts(tx, job, size + 1);
+        continue;
+      }
+    } else if (receipts.length === 1) {
+      // Discard whole supplementary records before excluding an indivisible turn.
+      for (const group of [
+        context.research ?? [],
+        context.previous,
+        context.dreams,
+        context.notes,
+        context.findings,
+      ]) {
+        while (context.turns.length && group.length) {
+          group.pop();
+          if (fitsReview(context, now))
+            return { receipts, context, deferred: false, overBudget: false };
+        }
+      }
+      return {
+        receipts,
+        context: null,
+        deferred: false,
+        overBudget:
+          context.turns.length > 0 &&
+          personalReviewPrompt(context, now).length > personalReviewPromptLimit,
+      };
+    } else {
+      tooLarge = receipts.length;
+    }
+
+    const lower = fitting?.receipts.length ?? 0;
+    // At this point a larger prefix has failed. Probe between the two sizes
+    // without invoking the model or acknowledging any of the trial inputs.
+    if (fitting && tooLarge - lower <= 1)
+      return { ...fitting, deferred: false, overBudget: false };
+    size = Math.max(1, Math.floor((lower + tooLarge) / 2));
+  }
+}
+
+function fingerprint(value: Awaited<ReturnType<typeof discoveryBatch>>) {
   return createHash("sha256").update(JSON.stringify(value)).digest("hex");
 }
 
-export async function preparePersonalReview(job: Job, now = new Date()) {
+export async function preparePersonalReview(
+  job: Job,
+  now = new Date(),
+  maxReceipts?: number
+) {
+  if (
+    maxReceipts !== undefined &&
+    (!Number.isSafeInteger(maxReceipts) || maxReceipts < 1)
+  )
+    throw new Error("Invalid review receipt limit.");
   return db.transaction(async (tx) => {
     await lockMemoryOwner(tx, job.scope);
     const [slot] = await tx
@@ -216,15 +318,22 @@ export async function preparePersonalReview(job: Job, now = new Date()) {
       .from(scopes)
       .where(leased(job, now))
       .limit(1);
-    const context = slot ? await loadPersonalReviewContext(tx, job, now) : null;
-    return { context, fingerprint: fingerprint(context) };
+    const page = slot
+      ? await discoveryBatch(tx, job, now, maxReceipts)
+      : { receipts: [], context: null, deferred: true, overBudget: false };
+    return {
+      context: page.context,
+      fingerprint: fingerprint(page),
+      maxReceipts,
+      receiptCount: page.receipts.length,
+    };
   });
 }
 
 export async function finishPersonalReview(
   job: Job,
   prepared: Awaited<ReturnType<typeof preparePersonalReview>>,
-  decision: PersonalReviewDecision | null,
+  decisions: readonly PersonalReviewDecision[] | null,
   now = new Date()
 ) {
   return db.transaction(async (tx) => {
@@ -236,61 +345,136 @@ export async function finishPersonalReview(
       .limit(1)
       .for("update");
     if (!slot) return false;
-    const context = await loadPersonalReviewContext(tx, job, now);
-    if (fingerprint(context) !== prepared.fingerprint) {
+    const page = await discoveryBatch(tx, job, now, prepared.maxReceipts);
+    const { context } = page;
+    if (page.deferred || fingerprint(page) !== prepared.fingerprint) {
       const nextCheck = after(now, quietMs);
       await tx
         .update(scopes)
         .set({
           availableAt: nextCheck,
           dueAt: nextCheck,
-          reason: "quiet",
+          reason: page.receipts.length ? "quiet" : job.reason,
           leaseToken: null,
           attempts: 0,
         })
         .where(leased(job, now));
       return false;
     }
-    if (context && decision) {
-      const validated = personalReviewDecisionSchema.parse(decision);
+    if (context && decisions?.length) {
       const refs = reviewEvidenceRefs(context);
-      if (
-        validated.origin &&
-        !refs.turns.some(
-          (turn) =>
-            turn.sessionId === validated.origin?.sessionId &&
-            turn.turnId === validated.origin.turnId
+      // Each admission can see the earlier candidates inserted in this transaction.
+      for (const [candidateIndex, decision] of decisions.entries()) {
+        const validated = personalReviewDecisionSchema.parse(decision);
+        if (
+          validated.origin &&
+          !refs.turns.some(
+            (turn) =>
+              turn.sessionId === validated.origin?.sessionId &&
+              turn.turnId === validated.origin.turnId
+          )
         )
-      )
-        throw new Error("Review origin must refer to an owned input turn.");
-      await tx.insert(runs).values({
-        ...job.scope,
-        scopeKey: job.scopeKey,
-        namespace: job.namespace,
-        reason: job.reason,
-        dueAt: job.dueAt,
-        reviewedAt: now,
-        decision: validated,
-        evidenceRefs: refs,
-        ...(await admitPersonalReviewResearch(
-          tx,
-          job,
-          context,
-          validated,
-          now
-        )),
-      });
-    } else if (context || decision) {
+          throw new Error("Review origin must refer to an owned input turn.");
+        const memory =
+          validated.action === "investigate"
+            ? validated.supportingMemory
+            : undefined;
+        const evidence =
+          validated.action === "investigate"
+            ? {
+                turns: refs.turns.filter(
+                  (t) =>
+                    t.sessionId === validated.origin.sessionId &&
+                    t.turnId === validated.origin.turnId
+                ),
+                notes: refs.notes.filter((n) => memory?.notes.includes(n.id)),
+                dreams: refs.dreams.filter((d) =>
+                  memory?.dreams.includes(d.id)
+                ),
+                deliveries: [],
+              }
+            : refs;
+        if (
+          memory &&
+          (evidence.notes.length !== memory.notes.length ||
+            evidence.dreams.length !== memory.dreams.length)
+        )
+          throw new Error(
+            "Research memory must belong to the reviewed context."
+          );
+        if (validated.action === "investigate")
+          delete validated.supportingMemory;
+        // oxlint-disable-next-line eslint/no-await-in-loop -- Candidate deduplication reads earlier writes in this transaction.
+        await tx.insert(runs).values({
+          ...job.scope,
+          scopeKey: job.scopeKey,
+          namespace: job.namespace,
+          reason: job.reason,
+          candidateIndex,
+          dueAt: job.dueAt,
+          reviewedAt: now,
+          decision: validated,
+          evidenceRefs: evidence,
+          // oxlint-disable-next-line eslint/no-await-in-loop -- Evaluate in the selected priority order.
+          ...(await admitPersonalReviewResearch(
+            tx,
+            job,
+            context,
+            validated,
+            now
+          )),
+        });
+      }
+    } else if (context || decisions) {
       throw new Error("Review evidence and decision must match.");
     }
-    const dueAt = after(now, dayMs);
+    if (page.receipts.length) {
+      await tx
+        .insert(personalReviewedTurns)
+        .values(
+          page.receipts.map(({ sessionId, turnId }) => ({
+            ...job.scope,
+            namespace: job.namespace,
+            scopeKey: job.scopeKey,
+            sessionId,
+            turnId,
+            outcome: page.overBudget
+              ? ("over_budget" as const)
+              : context?.turns.some(
+                    (t) => t.sessionId === sessionId && t.turnId === turnId
+                  ) ||
+                  context?.findings.some(
+                    (f) => f.sessionId === sessionId && f.id === turnId
+                  )
+                ? ("reviewed" as const)
+                : ("ineligible" as const),
+            reviewedAt: now,
+          }))
+        )
+        .onConflictDoNothing();
+    }
+    for (const sessionId of new Set(page.receipts.map((r) => r.sessionId))) {
+      // oxlint-disable-next-line eslint/no-await-in-loop -- Retention runs in the same owner-locked transaction as the acknowledgements.
+      await pruneReviewedDeliveries(
+        tx,
+        job.namespace,
+        job.scope,
+        job.scopeKey,
+        sessionId
+      );
+    }
+    const remaining = await discoveryReceipts(tx, job, 1);
+    // dueAt is the unique identity of a check; even back-to-back batches need distinct instants.
+    const dueAt = remaining.length
+      ? new Date(Math.max(now.getTime(), job.dueAt.getTime() + 1))
+      : after(now, dayMs);
     await tx
       .update(scopes)
       .set({
         availableAt: dueAt,
         dueAt,
         lastReviewedAt: now,
-        reason: "periodic",
+        reason: remaining.length ? "quiet" : "periodic",
         leaseToken: null,
         attempts: 0,
       })

@@ -340,9 +340,8 @@ it.each([
       { ...turn, question: turn.question + " " + period }
     );
     expect(result.status).toBe("completed");
-    expect(result.steps[0]?.input).toMatchObject({
-      period: "annual",
-      fiscalYear: 2024,
+    expect(result.steps[0]).toMatchObject({
+      input: { period: "annual", fiscalYear: 2024 },
     });
   }
 );
@@ -375,9 +374,8 @@ it.each(["2021년", null])(
     });
     const result = await run({ period }, fy21);
     expect(result.status).toBe("completed");
-    expect(result.steps[0]?.input).toMatchObject({
-      fiscalYear: 2021,
-      period: "annual",
+    expect(result.steps[0]).toMatchObject({
+      input: { fiscalYear: 2021, period: "annual" },
     });
   }
 );

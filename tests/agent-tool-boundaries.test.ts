@@ -36,6 +36,7 @@ describe("root and worker capability boundaries", () => {
       "exa_search.ts",
       "filings.ts",
       "finish-chat-task.ts",
+      "finish-personal-review.ts",
       "get_investor_flow.ts",
       "get_market_candles.ts",
       "get_market_quote.ts",

@@ -6,6 +6,7 @@ import { gateway, wrapLanguageModel } from "ai";
 import { openRouterCostMiddleware } from "@agent/lib/openrouter-cost";
 import { researchWorkerToolChoice } from "@agent/lib/research-worker-tool-choice";
 import {
+  personalReviewTools,
   telegramReviewTools,
   telegramTaskTools,
 } from "@agent/lib/telegram-worker-tools";
@@ -17,6 +18,8 @@ import {
 import { scheduledRunIdentity } from "@agent/lib/schedules/identity";
 import { isTelegramTaskWorkerActive } from "@db/services/telegram-task-delivery";
 import { isScheduledAgentRunLeaseActive } from "@db/services/scheduled-agent-run-leases";
+import { isPersonalReviewWorkerLeaseActive } from "@db/services/personal-review-research";
+import { runtimePersonalNoteNamespace } from "@agent/lib/personal-note-namespace";
 import { getGatewayModel } from "@db/services/settings";
 import { scopeFromPrincipal } from "@agent/lib/principal-scope";
 import { isSourceComparison, resolveModeValue } from "@agent/lib/mode";
@@ -121,7 +124,28 @@ export default defineAgent({
         "The scheduled Telegram session does not match its recipient."
       );
     const origin = ctx.session.auth.initiator ?? caller;
+    const privateReview = origin.authenticator === "personal-review-worker";
+    if (
+      (privateReview || caller.authenticator === "personal-review-worker") &&
+      (!privateReview ||
+        ctx.channel.kind !== "channel:chat-task" ||
+        caller.authenticator !== origin.authenticator ||
+        caller.issuer !== "open-instinct" ||
+        caller.principalType !== "user" ||
+        caller.principalId !== origin.principalId ||
+        caller.attributes.chatTaskId !== origin.attributes.chatTaskId ||
+        caller.attributes.chatTaskRevision !==
+          origin.attributes.chatTaskRevision ||
+        !(await isPersonalReviewWorkerLeaseActive(
+          runtimePersonalNoteNamespace(),
+          scope,
+          z.uuid().parse(caller.attributes.chatTaskId),
+          z.uuid().parse(caller.attributes.chatTaskRevision)
+        )))
+    )
+      throw new Error("The private research lease is no longer active.");
     const telegramTask =
+      !privateReview &&
       (ctx.channel.kind === "channel:chat-task" ||
         origin.authenticator === "chat-task-worker" ||
         caller.authenticator === "chat-task-worker") &&
@@ -149,11 +173,13 @@ export default defineAgent({
           "This Telegram research task is no longer active for this worker."
         );
     }
-    const workerPolicy = telegramTask
-      ? telegramTaskTools
-      : telegramReview
-        ? telegramReviewTools
-        : undefined;
+    const workerPolicy = privateReview
+      ? personalReviewTools
+      : telegramTask
+        ? telegramTaskTools
+        : telegramReview
+          ? telegramReviewTools
+          : undefined;
     const selection = await getGatewayModel(scope);
     if (selection !== openRouterHydrogen.id) {
       if (!workerPolicy) return selection;

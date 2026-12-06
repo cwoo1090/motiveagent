@@ -130,9 +130,12 @@ to pause automatic reviews for a deployment.
 ### Periodic review of investment conversations
 
 Set `MOTIVE_PROACTIVE_REVIEW=1` to enable periodic review. Invited Telegram users receive qualifying follow-ups by default. They can check `/alerts`, turn them off with `/alerts_off`, and resume new follow-ups with `/alerts_on`. The private WebChat pilot still uses the workspace opt-in described below. After
-30 quiet minutes, the reviewer reads the investor’s retained questions,
-the answers already delivered, and relevant notes. It can propose one
-investigation, wait for a specific change, or close a question. A proposal
+30 quiet minutes, the reviewer considers unread exchanges together in delivery order. If they
+exceed the input budget, it splits at a conversation-turn boundary so each
+question and its delivered answers stay together. Each committed batch leaves the rest
+ready for the next scheduler tick. It queues independent investigations in priority order and can wait for a
+specific change or close a question. Each queued investigation stays linked to
+its original exchange as other conversations continue. A proposal
 identifies a first comparison, the result that would settle it, any observation
 that calls for a second source, and the evidence needed to reach a conclusion.
 The reviewer chooses that comparison before it sees the available filing
@@ -141,8 +144,10 @@ and its conditions to the available tools. The read-only worker can check
 operating cash against operating earnings and compare matched product prices
 and sales quantities in Korean
 public filings. It uses the company and reporting period grounded in the chat
-and the server-side `DART_API_KEY`. It saves its evidence, calculations and
-remaining uncertainty privately for subsequent reviews.
+and the server-side `DART_API_KEY`. Other comparisons use the existing research
+worker in a private session, with public search, filing reads and page fetches.
+The worker records its conclusion and limitations privately. The runtime attaches
+source URLs and passages from the public documents opened during that assignment.
 
 After a comparison produces evidence, a private contact assessment reads the
 original exchange and newer conversation activity. It considers what the

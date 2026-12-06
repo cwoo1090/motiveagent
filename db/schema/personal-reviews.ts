@@ -15,6 +15,7 @@ import {
 import type { PersonalReviewDecision } from "@shared/personal-memory/review";
 import type { ReviewContactDecision } from "@shared/personal-memory/review-contact";
 import type { ReviewResearchResult } from "@shared/personal-memory/review-research";
+import { agentSessions } from "./sessions";
 import { workspaceMemberships } from "./workspaces";
 
 const owner = () => ({
@@ -67,6 +68,47 @@ export const personalReviewScopes = pgTable(
   ]
 );
 
+// The discovery acknowledgement outlives ordinary receipt pruning. It stores no message content.
+export const personalReviewedTurns = pgTable(
+  "personal_reviewed_turns",
+  {
+    ...owner(),
+    sessionId: text("session_id")
+      .notNull()
+      .references(() => agentSessions.sessionId, { onDelete: "cascade" }),
+    turnId: text("turn_id").notNull(),
+    outcome: text("outcome", {
+      enum: ["reviewed", "ineligible", "over_budget"],
+    })
+      .notNull()
+      .default("reviewed"),
+    reviewedAt: instant("reviewed_at").notNull(),
+  },
+  (t) => [
+    primaryKey({
+      name: "personal_reviewed_turn_pk",
+      columns: [
+        t.namespace,
+        t.workspaceId,
+        t.userId,
+        t.scopeKey,
+        t.sessionId,
+        t.turnId,
+      ],
+    }),
+    foreignKey({
+      name: "personal_reviewed_turn_scope_fk",
+      columns: [t.namespace, t.workspaceId, t.userId, t.scopeKey],
+      foreignColumns: [
+        personalReviewScopes.namespace,
+        personalReviewScopes.workspaceId,
+        personalReviewScopes.userId,
+        personalReviewScopes.scopeKey,
+      ],
+    }).onDelete("cascade"),
+  ]
+);
+
 export const personalReviewRuns = pgTable(
   "personal_review_runs",
   {
@@ -75,6 +117,7 @@ export const personalReviewRuns = pgTable(
     reason: text("reason", { enum: ["quiet", "periodic"] }).notNull(),
     dueAt: instant("due_at").notNull(),
     reviewedAt: instant("reviewed_at").notNull(),
+    candidateIndex: integer("candidate_index").notNull().default(0),
     decision: jsonb("decision").$type<PersonalReviewDecision>().notNull(),
     researchState: text("research_state", {
       enum: [
@@ -126,7 +169,8 @@ export const personalReviewRuns = pgTable(
       t.workspaceId,
       t.userId,
       t.scopeKey,
-      t.dueAt
+      t.dueAt,
+      t.candidateIndex
     ),
     uniqueIndex("personal_research_check_once")
       .on(t.namespace, t.workspaceId, t.userId, t.scopeKey, t.researchKey)

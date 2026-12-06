@@ -9,10 +9,7 @@ import {
   unique,
   uuid,
 } from "drizzle-orm/pg-core";
-import type {
-  ReviewResearchResult,
-  ReviewResearchStep,
-} from "@shared/personal-memory/review-research";
+import type { ReviewResearchResult } from "@shared/personal-memory/review-research";
 import { chats } from "./chats";
 import { agentSessions } from "./sessions";
 import { workspaceMemberships } from "./workspaces";
@@ -67,7 +64,7 @@ export const webChatReviewPublications = pgTable(
         Pick<ReviewResearchResult, "summary" | "limitation"> & {
           baselineAnswer: string;
           steps: Pick<
-            ReviewResearchStep,
+            ReviewResearchResult["steps"][number],
             "tool" | "source" | "values" | "calculation" | "observation"
           >[];
         }

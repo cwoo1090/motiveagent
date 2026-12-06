@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { mayRetainWebChatText, publicPageUrl } from "./retention";
 
 const cashBridgeAccounts = [
   { account: "receivables", name: /채권|receivabl/iu },
@@ -67,8 +68,33 @@ const step = z.strictObject({
 });
 export type ReviewResearchStep = z.infer<typeof step>;
 
+const publicSourceStep = z.strictObject({
+  tool: z.literal("public_source_read"),
+  source: z.strictObject({
+    url: z
+      .url()
+      .max(2_048)
+      .refine((url) => publicPageUrl(url) === url),
+    retrievedAt: z.iso.datetime({ offset: true }),
+  }),
+  excerpts: z
+    .array(z.string().trim().min(1).max(4_000).refine(mayRetainWebChatText))
+    .min(1)
+    .max(7),
+  values: z.tuple([]),
+  calculation: z.null(),
+  observation: z
+    .string()
+    .trim()
+    .min(1)
+    .max(2_000)
+    .refine(mayRetainWebChatText)
+    .optional(),
+});
+
 export const reviewResearchResultSchema = z
   .strictObject({
+    method: z.literal("public_research").optional(),
     status: z.enum(["completed", "held"]),
     summary: z.string().trim().min(1).max(2_000),
     limitation: z.string().trim().min(1).max(1_200),
@@ -77,12 +103,34 @@ export const reviewResearchResultSchema = z
       turnId: z.string().min(1),
       answerExcerpt: shortText,
     }),
-    steps: z.array(step).max(2),
+    steps: z.array(z.union([step, publicSourceStep])),
   })
-  .refine(
-    (r) =>
-      r.status === "held" ||
-      (r.steps.length > 0 &&
-        r.steps.every((s) => s.source !== null && s.values.length > 0))
+  .refine((r) =>
+    r.method === "public_research"
+      ? r.steps.every((s) => s.tool === "public_source_read")
+      : r.steps.length <= 2 &&
+        (r.status === "held" ||
+          (r.steps.length > 0 && r.steps.every(hasReviewEvidence)))
   );
 export type ReviewResearchResult = z.infer<typeof reviewResearchResultSchema>;
+
+export function hasReviewEvidence(
+  s: z.infer<typeof step> | z.infer<typeof publicSourceStep>
+) {
+  if (s.tool === "public_source_read") return true;
+  const filing = s.source;
+  if (!filing) return false;
+  return (
+    filing.url ===
+      `https://dart.fss.or.kr/dsaf001/main.do?rcpNo=${filing.receiptId}` &&
+    s.values.length > 0
+  );
+}
+
+export function reviewEvidencePassages(
+  s: ReviewResearchResult["steps"][number]
+) {
+  return s.tool === "public_source_read"
+    ? s.excerpts
+    : [s.observation, ...s.excerpts];
+}

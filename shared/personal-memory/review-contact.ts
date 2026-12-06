@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { publicPageUrl } from "./retention";
 
 const reason = z.string().trim().min(1).max(500);
 const origin = z.strictObject({
@@ -16,18 +17,17 @@ export const reviewContactDecisionSchema = z.discriminatedUnion("action", [
       sourceUrls: z
         .array(
           z
-            .string()
-            .regex(
-              /^https:\/\/dart\.fss\.or\.kr\/dsaf001\/main\.do\?rcpNo=\d{14}$/u
-            )
+            .url()
+            .max(2_048)
+            .refine((url) => publicPageUrl(url) === url)
         )
         .min(1)
         .max(2),
     }),
     timing: origin.extend({ userQuote: z.string().trim().min(1).max(400) }),
     evidence: z.strictObject({
-      stepIndex: z.int().min(0).max(1),
-      quote: z.string().trim().min(1).max(600),
+      stepIndex: z.int().nonnegative(),
+      quote: z.string().trim().min(1).max(4_000),
     }),
   }),
   z.strictObject({

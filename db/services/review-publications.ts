@@ -9,7 +9,10 @@ import {
 import type { AccessScope } from "@shared/identity/access-scope";
 import type { ReviewContactDecision } from "@shared/personal-memory/review-contact";
 import type { PersonalReviewContext } from "@shared/personal-memory/review";
-import type { ReviewResearchResult } from "@shared/personal-memory/review-research";
+import {
+  hasReviewEvidence,
+  type ReviewResearchResult,
+} from "@shared/personal-memory/review-research";
 import type { PersonalMemoryTransaction } from "./personal-memory-ordering";
 import { canEnrollForReview, reviewChannel } from "./webchat-pilot";
 
@@ -48,7 +51,8 @@ export async function publishReviewContact(
     .limit(1);
   if (!enrollment) return;
 
-  const source = researchResult.steps[decision.evidence.stepIndex]?.source;
+  const selected = researchResult.steps[decision.evidence.stepIndex];
+  const source = selected?.source;
   const [origin] = turn.originMessageIds;
   // Coalesced user inputs have no unambiguous WebChat bubble to quote.
   if (
@@ -58,24 +62,37 @@ export async function publishReviewContact(
     origin.length === "message:".length
   )
     return;
-  const steps = researchResult.steps.filter(
-    (s) => s.source?.url === source.url && s.values.length
-  );
+  const steps =
+    researchResult.method === "public_research"
+      ? [selected]
+      : researchResult.steps.filter(
+          (s) => s.source?.url === source.url && hasReviewEvidence(s)
+        );
+  const publicPassage =
+    researchResult.method === "public_research"
+      ? decision.evidence.quote
+      : undefined;
   const facts = steps
-    .map((s) =>
-      JSON.stringify([
+    .map((s) => {
+      if (s.tool === "public_source_read")
+        return JSON.stringify([
+          s.tool,
+          s.source.url,
+          publicPassage ?? s.excerpts[0],
+        ]);
+      return JSON.stringify([
         s.tool,
         s.input.kind,
-        source.corpCode,
-        source.fiscalYear,
-        source.period,
+        s.source?.corpCode,
+        s.source?.fiscalYear,
+        s.source?.period,
         s.input.cashMeasure,
         s.input.pricingScope?.normalize("NFKC").trim().toLowerCase() ?? null,
         s.values
           .map((v) => JSON.stringify([v.label, v.unit, v.current, v.previous]))
           .toSorted(),
-      ])
-    )
+      ]);
+    })
     .toSorted();
   const materialKey = createHash("sha256")
     .update(JSON.stringify(facts))
@@ -93,18 +110,34 @@ export async function publishReviewContact(
       originText: turn.question,
       text: decision.draft.text,
       sourceUrl: source.url,
-      sourceLabel: [source.issuer, source.periodLabel].join(" · "),
+      sourceLabel:
+        "issuer" in source
+          ? [source.issuer, source.periodLabel].join(" · ")
+          : new URL(source.url).hostname,
       evidence: {
         baselineAnswer: researchResult.baseline.answerExcerpt,
-        summary: researchResult.summary,
+        summary:
+          researchResult.method === "public_research"
+            ? decision.draft.text
+            : researchResult.summary,
         limitation: researchResult.limitation,
         steps: steps.map(
-          ({ tool, source: filing, values, calculation, observation }) => ({
+          ({
             tool,
             source: filing,
             values,
             calculation,
             observation,
+            excerpts,
+          }) => ({
+            tool,
+            source: filing,
+            values,
+            calculation,
+            observation:
+              tool === "public_source_read"
+                ? (publicPassage ?? excerpts[0] ?? observation)
+                : observation,
           })
         ),
       },

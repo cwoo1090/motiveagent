@@ -1,3 +1,4 @@
+import { reviewQuestionClosure } from "./review-closure";
 import { runtimePersonalNoteNamespace } from "@agent/lib/personal-note-namespace";
 import { decideReviewContact } from "@agent/lib/review-contact";
 import {
@@ -12,15 +13,26 @@ export async function runPersonalReviewContact() {
   const job = await claimPersonalReviewContact(runtimePersonalNoteNamespace());
   if (!job) return;
   try {
-    const decision = await decideReviewContact({
-      scope: job.scope,
-      turn: job.turn,
-      context: job.context,
-      researchResult: job.researchResult,
-      researchFinishedAt: job.researchFinishedAt,
-      now: new Date(),
-      abortSignal: AbortSignal.timeout(90_000),
-    });
+    const abortSignal = AbortSignal.timeout(90_000);
+    const closed = await reviewQuestionClosure(
+      job.scope,
+      job.decision,
+      job.turn,
+      job.context,
+      abortSignal
+    );
+    const decision =
+      closed ??
+      (await decideReviewContact({
+        question: job.decision.question,
+        scope: job.scope,
+        turn: job.turn,
+        context: job.context,
+        researchResult: job.researchResult,
+        researchFinishedAt: job.researchFinishedAt,
+        now: new Date(),
+        abortSignal,
+      }));
     await finishPersonalReviewContact(job, decision);
   } catch {
     console.warn("[personal-review] private contact assessment failed");

@@ -351,6 +351,20 @@
       "when": 1796359903542,
       "tag": "0049_vault_service_connections",
       "breakpoints": true
+    },
+    {
+      "idx": 50,
+      "version": "7",
+      "when": 1796556110701,
+      "tag": "0050_review_candidate_order",
+      "breakpoints": true
+    },
+    {
+      "idx": 51,
+      "version": "7",
+      "when": 1796558291893,
+      "tag": "0051_review_discovery_progress",
+      "breakpoints": true
     }
   ]
 }

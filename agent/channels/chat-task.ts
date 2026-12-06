@@ -23,6 +23,22 @@ export default defineChannel({
   audience: () => "private",
   async receive(input, { from }) {
     const { taskId } = targetSchema.parse(input.target);
+    if (input.auth?.authenticator === "personal-review-worker") {
+      const lease = z.uuid().parse(input.auth.attributes.chatTaskRevision);
+      if (
+        input.auth.issuer !== "open-instinct" ||
+        input.auth.principalType !== "user" ||
+        input.auth.attributes.chatTaskId !== taskId
+      )
+        throw new Error(
+          "Private reviews require a matching internal identity."
+        );
+      return from(`personal-review:${taskId}:${lease}`).send(input.message, {
+        auth: input.auth,
+        idempotencyKey: input.idempotencyKey,
+        title: "Private follow-up research",
+      });
+    }
     if (
       input.auth?.authenticator !== "chat-task-worker" ||
       input.auth.attributes.chatTaskId !== taskId

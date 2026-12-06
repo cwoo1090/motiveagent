@@ -1,3 +1,4 @@
+import type { ReviewContactDecision } from "@shared/personal-memory/review-contact";
 import { telegramReviewEnabled } from "./webchat-pilot";
 import { createHash, randomUUID } from "node:crypto";
 import {
@@ -8,7 +9,7 @@ import {
   gt,
   gte,
   inArray,
-  like,
+  isNotNull,
   lte,
   notExists,
   sql,
@@ -27,6 +28,7 @@ import type {
 } from "@shared/personal-memory/review";
 import {
   cashBridgeFocus,
+  hasReviewEvidence,
   reviewResearchResultSchema,
   type ReviewResearchResult,
 } from "@shared/personal-memory/review-research";
@@ -34,7 +36,7 @@ import {
   lockMemoryOwner,
   type PersonalMemoryTransaction,
 } from "./personal-memory-ordering";
-import { loadPersonalReviewContext } from "./personal-review-context";
+import { readOpenReview, reviewOriginBasis } from "./personal-review-context";
 
 interface Owner {
   namespace: string;
@@ -59,17 +61,6 @@ function normalizedIdentity(value: string | null) {
   return value?.normalize("NFKC").toLowerCase().trim() ?? null;
 }
 
-// Decisions and private work products are derived from this evidence. Including
-// them would invalidate an admitted comparison as soon as its own proposal was saved.
-function researchBasis({
-  turns,
-  notes,
-  dreams,
-  findings,
-}: PersonalReviewContext) {
-  return digest(JSON.stringify({ turns, notes, dreams, findings }));
-}
-
 export async function admitPersonalReviewResearch(
   tx: PersonalMemoryTransaction,
   owner: Owner,
@@ -78,7 +69,6 @@ export async function admitPersonalReviewResearch(
   now: Date
 ) {
   if (decision.action !== "investigate" || !decision.checkPlan) return {};
-  const basis = researchBasis(context);
   const plan = decision.checkPlan;
   const origin = context.turns.find(
     (t) =>
@@ -93,20 +83,22 @@ export async function admitPersonalReviewResearch(
       "A staged comparison needs the original question and delivered answer."
     );
   }
-  const firstKey = digest(
-    JSON.stringify([
-      decision.origin.sessionId,
-      decision.origin.turnId,
-      basis,
-      plan.kind,
-      plan.cashMeasure ?? null,
-      normalizedIdentity(plan.pricingScope ?? null),
-      plan.followUp?.kind ?? null,
-      normalizedIdentity(plan.issuer),
-      normalizedIdentity(plan.period),
-      plan.kind === "other" ? normalizedIdentity(plan.firstComparison) : null,
-    ])
-  );
+  const basis = reviewOriginBasis(origin);
+  const firstKeyFor = (admittedBasis: string) =>
+    digest(
+      JSON.stringify([
+        decision.origin.sessionId,
+        decision.origin.turnId,
+        admittedBasis,
+        plan.kind,
+        plan.cashMeasure ?? null,
+        normalizedIdentity(plan.pricingScope ?? null),
+        plan.followUp?.kind ?? null,
+        normalizedIdentity(plan.issuer),
+        normalizedIdentity(plan.period),
+        plan.kind === "other" ? normalizedIdentity(plan.firstComparison) : null,
+      ])
+    );
   const bridge = plan.followUp?.kind;
   const focusedCashCheck =
     bridge === "cash_bridge_if_conversion_falls" ||
@@ -117,24 +109,42 @@ export async function admitPersonalReviewResearch(
       : [];
   // Prefix groups the same first comparison, trigger, origin and evidence.
   // Account order and synonyms in the human-readable proposal do not affect it.
-  const key = firstKey + ":" + accounts.join("+");
+  const key = firstKeyFor(basis) + ":" + accounts.join("+");
   const prior = await tx
     .select({
       key: runs.researchKey,
       state: runs.researchState,
+      basis: runs.researchBasis,
       reachedBridge: sql<boolean>`coalesce(${runs.researchResult}->'steps'->1->>'tool' = 'cash_flow_bridge',false)`,
     })
     .from(runs)
-    .where(and(owns(owner), like(runs.researchKey, firstKey + ":%")));
+    .where(
+      and(
+        owns(owner),
+        isNotNull(runs.researchKey),
+        sql`${runs.decision}->'origin' = ${JSON.stringify(decision.origin)}::jsonb`
+      )
+    );
   // The first comparison must actually have opened the bridge and left it
   // unresolved before a new account can justify another read of this filing.
-  const duplicate = prior.some(
-    (row) =>
-      row.key === key ||
-      !accounts.length ||
-      row.state !== "held" ||
-      !row.reachedBridge
-  );
+  const duplicate = prior.some((row) => {
+    // Older rows hashed the entire discovery window. Compare the method using
+    // their original hash so an upgrade cannot admit the same check twice.
+    if (
+      !row.key ||
+      !row.basis ||
+      (row.basis.startsWith("origin:") && row.basis !== basis)
+    )
+      return false;
+    const prefix = firstKeyFor(row.basis) + ":";
+    return (
+      row.key.startsWith(prefix) &&
+      (row.key === prefix + accounts.join("+") ||
+        !accounts.length ||
+        row.state !== "held" ||
+        !row.reachedBridge)
+    );
+  });
   return duplicate
     ? { researchState: "duplicate" as const }
     : {
@@ -185,43 +195,6 @@ function due(namespace: string, now: Date) {
   );
 }
 
-async function currentInput(
-  tx: PersonalMemoryTransaction,
-  owner: Owner,
-  row: typeof runs.$inferSelect,
-  now: Date
-) {
-  if (row.decision.action !== "investigate" || !row.decision.checkPlan)
-    return null;
-  const decision = row.decision;
-  const [closed] = await tx
-    .select({ id: runs.id })
-    .from(runs)
-    .where(
-      and(
-        owns(owner),
-        gt(runs.reviewedAt, row.reviewedAt),
-        sql`${runs.decision}->>'action' = 'close'`,
-        sql`${runs.decision}->'origin'->>'sessionId' = ${decision.origin.sessionId} and ${runs.decision}->'origin'->>'turnId' = ${decision.origin.turnId}`
-      )
-    )
-    .limit(1);
-  if (closed) return null;
-  const context = await loadPersonalReviewContext(tx, owner, now);
-  if (!context || researchBasis(context) !== row.researchBasis) return null;
-  const turn = context.turns.find(
-    (t) =>
-      t.sessionId === decision.origin.sessionId &&
-      t.turnId === decision.origin.turnId
-  );
-  if (!turn) return null;
-  return {
-    context,
-    turn,
-    decision: { ...decision, checkPlan: row.decision.checkPlan },
-  };
-}
-
 const invalidated = {
   researchState: "superseded" as const,
   researchKey: null,
@@ -248,7 +221,7 @@ export async function claimPersonalReviewResearch(
         )
       )
       .where(due(namespace, now))
-      .orderBy(asc(runs.researchAvailableAt), runs.id)
+      .orderBy(asc(runs.researchAvailableAt), asc(runs.candidateIndex), runs.id)
       .limit(1)
       .for("update", { of: workspaceMemberships, skipLocked: true });
     if (!owner) return null;
@@ -262,14 +235,25 @@ export async function claimPersonalReviewResearch(
           eq(runs.userId, owner.userId)
         )
       )
-      .orderBy(asc(runs.researchAvailableAt), runs.id)
+      .orderBy(asc(runs.researchAvailableAt), asc(runs.candidateIndex), runs.id)
       .limit(1)
       .for("update");
     if (!row) return null;
     const scope = { namespace, scope: owner, scopeKey: row.scopeKey };
-    const input = await currentInput(tx, scope, row, now);
-    if (!input) {
-      await tx.update(runs).set(invalidated).where(eq(runs.id, row.id));
+    const input = await readOpenReview(tx, row, now);
+    if (input.status !== "ready") {
+      await tx
+        .update(runs)
+        .set(
+          input.status === "defer"
+            ? {
+                researchState: "pending",
+                researchLeaseToken: null,
+                researchAvailableAt: new Date(now.getTime() + 60_000),
+              }
+            : invalidated
+        )
+        .where(eq(runs.id, row.id));
       return null;
     }
     const leaseToken = randomUUID();
@@ -284,7 +268,9 @@ export async function claimPersonalReviewResearch(
       .where(eq(runs.id, row.id));
     return {
       ...scope,
-      ...input,
+      context: input.context,
+      turn: input.turn,
+      decision: input.decision,
       runId: row.id,
       leaseToken,
       reviewedAt: row.reviewedAt,
@@ -293,6 +279,37 @@ export async function claimPersonalReviewResearch(
 }
 
 type Job = NonNullable<Awaited<ReturnType<typeof claimPersonalReviewResearch>>>;
+
+export async function isPersonalReviewWorkerLeaseActive(
+  namespace: string,
+  scope: AccessScope,
+  runId: string,
+  leaseToken: string,
+  now = new Date()
+) {
+  const [active] = await db
+    .select({ id: runs.id })
+    .from(runs)
+    .where(
+      and(
+        eq(runs.id, runId),
+        eq(runs.namespace, namespace),
+        eq(runs.workspaceId, scope.workspaceId),
+        eq(runs.userId, scope.userId),
+        eq(runs.researchState, "running"),
+        eq(runs.researchLeaseToken, leaseToken),
+        gt(runs.researchAvailableAt, now),
+        telegramReviewEnabled(
+          namespace,
+          runs.userId,
+          runs.workspaceId,
+          runs.dueAt
+        )
+      )
+    )
+    .limit(1);
+  return Boolean(active);
+}
 
 function leased(job: Job, now: Date) {
   return and(
@@ -306,7 +323,7 @@ function leased(job: Job, now: Date) {
 
 export async function finishPersonalReviewResearch(
   job: Job,
-  result: ReviewResearchResult,
+  result: ReviewResearchResult | (ReviewContactDecision & { action: "close" }),
   now = new Date()
 ) {
   return db.transaction(async (tx) => {
@@ -318,10 +335,50 @@ export async function finishPersonalReviewResearch(
       .limit(1)
       .for("update");
     if (!row) return false;
-    const input = await currentInput(tx, job, row, now);
-    if (!input) {
-      await tx.update(runs).set(invalidated).where(leased(job, now));
+    const input = await readOpenReview(tx, row, now);
+    if (input.status !== "ready") {
+      await tx
+        .update(runs)
+        .set(
+          input.status === "defer"
+            ? {
+                researchState: "pending",
+                researchLeaseToken: null,
+                researchAvailableAt: new Date(now.getTime() + 60_000),
+              }
+            : invalidated
+        )
+        .where(leased(job, now));
       return false;
+    }
+    if ("action" in result) {
+      if (
+        JSON.stringify(input.context.turns) !==
+          JSON.stringify(job.context.turns) ||
+        JSON.stringify(input.context.findings) !==
+          JSON.stringify(job.context.findings)
+      ) {
+        await tx
+          .update(runs)
+          .set({
+            researchState: "pending",
+            researchLeaseToken: null,
+            researchAvailableAt: now,
+          })
+          .where(leased(job, now));
+        return false;
+      }
+      await tx
+        .update(runs)
+        .set({
+          ...invalidated,
+          researchKey: row.researchKey,
+          contactState: "decided",
+          contactDecision: result,
+          contactDecidedAt: now,
+        })
+        .where(leased(job, now));
+      return true;
     }
     const verified = reviewResearchResultSchema.parse(result);
     const { baseline } = verified;
@@ -342,9 +399,7 @@ export async function finishPersonalReviewResearch(
         researchState: verified.status,
         researchResult: verified,
         researchFinishedAt: now,
-        ...(verified.steps.some(
-          (step) => step.source && step.values.length
-        ) && {
+        ...(verified.steps.some(hasReviewEvidence) && {
           contactState: "pending" as const,
           contactAvailableAt: now,
         }),

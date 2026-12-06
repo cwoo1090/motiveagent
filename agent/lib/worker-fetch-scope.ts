@@ -10,7 +10,11 @@ export const workerFetchScopeSchema = z.object({
 // arguments and visible citations cannot assign evidence to a task revision.
 export function workerFetchScope(context: AgentModeContext) {
   const caller = context.session.auth.current ?? context.session.auth.initiator;
-  if (caller?.authenticator !== "chat-task-worker") return undefined;
+  if (
+    caller?.authenticator !== "chat-task-worker" &&
+    caller?.authenticator !== "personal-review-worker"
+  )
+    return undefined;
   const scope = workerFetchScopeSchema.safeParse({
     taskId: caller.attributes.chatTaskId,
     revision: caller.attributes.chatTaskRevision,

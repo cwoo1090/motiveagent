@@ -5,15 +5,17 @@ import { runPersonalReviewResearch } from "@agent/lib/process-personal-review-re
 import { runPersonalReviewContact } from "@agent/lib/process-personal-review-contact";
 import { runChartWatchDiscovery } from "@agent/lib/chart-followup/discovery";
 import { runChartCloseWatches } from "@agent/lib/chart-followup/process";
+import { env } from "@shared/environment";
 
 export default defineSchedule({
   cron: "* * * * *",
-  run({ waitUntil }) {
+  run({ to, waitUntil }) {
     waitUntil(runPersonalReviews());
-    waitUntil(runPersonalReviewResearch());
+    waitUntil(runPersonalReviewResearch(to));
     waitUntil(runPersonalReviewContact());
     waitUntil(runChartWatchDiscovery());
     waitUntil(runChartCloseWatches());
-    waitUntil(deliverPendingTelegramFinding());
+    if (env.NODE_ENV !== "development")
+      waitUntil(deliverPendingTelegramFinding());
   },
 });

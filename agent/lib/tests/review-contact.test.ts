@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { reviewQuestionClosure } from "@agent/lib/review-closure";
 import { decideReviewContact } from "@agent/lib/review-contact";
 import { getGatewayModel } from "@db/services/settings";
 import { openRouterHydrogen } from "@shared/chat/models";
@@ -25,7 +26,7 @@ const turn: PersonalReviewContext["turns"][number] = {
 };
 const sourceUrl = "https://dart.fss.or.kr/dsaf001/main.do?rcpNo=20250311001085";
 const observation = "2024년 연간 영업현금흐름은 전년보다 늘었다.";
-const result: ReviewResearchResult = {
+const result = {
   status: "completed",
   summary: observation,
   limitation: "현금 증가의 지속성은 별개다.",
@@ -71,7 +72,7 @@ const result: ReviewResearchResult = {
       observation,
     },
   ],
-};
+} satisfies ReviewResearchResult;
 const base = {
   scope: { workspaceId: "owner-workspace", userId: "owner-internal-id" },
   turn,
@@ -95,7 +96,15 @@ const accepted = {
   addsToLastAnswer: true,
 };
 const api = vi.fn<typeof fetch>();
-function reply(output: typeof proposed | typeof accepted) {
+function reply(
+  output:
+    | typeof proposed
+    | typeof accepted
+    | (Omit<typeof proposed, "evidenceQuote"> & {
+        passageIndex: number;
+        evidenceQuote: null;
+      })
+) {
   api.mockResolvedValueOnce(
     Response.json({
       choices: [
@@ -300,7 +309,6 @@ it("compares 13-digit public won amounts while retaining signs, decimal precisio
 it("cannot cite a material finding using another filing’s URL or an unobserved second step", async () => {
   const first = result.steps[0];
   if (!first?.source) throw new Error("Expected the fixture's source");
-  reply(proposed);
   const wrongLink = {
     ...first,
     source: {
@@ -314,6 +322,7 @@ it("cannot cite a material finding using another filing’s URL or an unobserved
       researchResult: { ...result, steps: [wrongLink] },
     })
   ).toMatchObject({ action: "use_on_return", draft: null });
+  expect(api).not.toHaveBeenCalled();
   reply({ ...proposed, step: 1 });
   const emptySecond = { ...first, values: [] };
   expect(
@@ -326,7 +335,7 @@ it("cannot cite a material finding using another filing’s URL or an unobserved
       },
     })
   ).toMatchObject({ action: "use_on_return", draft: null });
-  expect(api).toHaveBeenCalledTimes(2);
+  expect(api).toHaveBeenCalledTimes(1);
 });
 
 it("skips missing, retracted or private baselines and held research without verifiable evidence", async () => {
@@ -359,3 +368,110 @@ it("skips missing, retracted or private baselines and held research without veri
   }
   expect(api).not.toHaveBeenCalled();
 });
+
+it.each([
+  ["open", null, null],
+  ["withdrawn", 0, "현금흐름 조사는 이제 그만해."],
+  ["answered", 0, "영업현금흐름도 증가했어."],
+] as const)(
+  "grounds %s in the subsequent exchange even after twenty unrelated turns",
+  async (action, entry, quote) => {
+    const later = {
+      ...turn,
+      turnId: "resolution",
+      deliveredAt: "2026-12-01T01:00:00Z",
+      question:
+        action === "withdrawn"
+          ? "현금흐름 조사는 이제 그만해."
+          : "다음은 반도체 장비 이야기야.",
+      answers: [
+        action === "answered"
+          ? "영업현금흐름도 증가했어."
+          : "다음 주제를 볼게.",
+      ],
+    };
+    const tail = Array.from({ length: 20 }, (_, i) => ({
+      ...later,
+      turnId: String(i),
+      deliveredAt: new Date(
+        Date.parse(later.deliveredAt) + (i + 1) * 60_000
+      ).toISOString(),
+      question: "장비 납기일이 언제야?",
+      answers: ["아직 미정이야."],
+    }));
+    const json = { action, entry, quote, reason: "후속 대화에서 확인했다." };
+    api.mockResolvedValueOnce(
+      Response.json({
+        choices: [
+          {
+            message: { role: "assistant", content: JSON.stringify(json) },
+            finish_reason: "stop",
+          },
+        ],
+      })
+    );
+    const decision = {
+      action: "investigate" as const,
+      origin: { sessionId: turn.sessionId, turnId: turn.turnId },
+      question: turn.question,
+      reason: "확인",
+      method: "공시의 현금흐름을 확인한다.",
+      stopCondition: "현금흐름 확인",
+    };
+    const closed = await reviewQuestionClosure(
+      base.scope,
+      decision,
+      turn,
+      { turns: [...tail, later, turn], findings: [] },
+      AbortSignal.timeout(5_000)
+    );
+    expect(closed?.action ?? "open").toBe(action === "open" ? "open" : "close");
+    const prompt = await new Response(api.mock.calls[0]?.[1]?.body).text();
+    expect(prompt).toContain(later.question);
+    expect(prompt).toContain(tail[0]?.question);
+  }
+);
+
+it.each([true, false])(
+  "checks the outgoing public-page message against the selected document's readings (supported=%s)",
+  async (supported) => {
+    const report = {
+      ...result,
+      method: "public_research",
+      summary: "Worker interpretation goes here.",
+      steps: ["one", "two", "selected"].map(
+        (id): ReviewResearchResult["steps"][number] => ({
+          tool: "public_source_read" as const,
+          source: {
+            url: "https://example.org/" + id,
+            retrievedAt: base.researchFinishedAt.toISOString(),
+          },
+          values: [],
+          calculation: null,
+          excerpts: [
+            "Opening row for " + id,
+            "The reported cash figure was 125 for " + id,
+          ],
+        })
+      ),
+    } satisfies ReviewResearchResult;
+    reply({ ...proposed, step: 2, passageIndex: 1, evidenceQuote: null });
+    reply({ ...accepted, supportsClaims: supported });
+    const decision = await decideReviewContact({
+      ...base,
+      researchResult: report,
+    });
+    expect(decision.action).toBe(supported ? "send_now" : "use_on_return");
+    expect(decision.draft?.sourceUrls ?? []).toEqual(
+      supported ? ["https://example.org/selected"] : []
+    );
+    expect(decision.evidence?.quote).toBe(
+      supported ? report.steps[2]?.excerpts[1] : undefined
+    );
+    const verifier = await new Response(api.mock.calls[1]?.[1]?.body).text();
+    expect(verifier).toContain("Opening row for selected");
+    expect(verifier).toContain("The reported cash figure was 125 for selected");
+    expect(verifier).not.toContain("example.org/one");
+    expect(verifier).not.toContain(report.summary);
+  }
+);

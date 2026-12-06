@@ -17,7 +17,7 @@ const researchTools = [
   "annotate_price_chart",
 ];
 // Restrict worker calls in both directions, including streamed provider tool calls.
-export const telegramTaskTools = telegramTools(
+export const telegramTaskTools = restrictedTools(
   new Set([
     ...researchTools,
     "prepare_comparison_image",
@@ -28,12 +28,26 @@ export const telegramTaskTools = telegramTools(
     "notes__read_connection",
   ])
 );
-export const telegramReviewTools = telegramTools(
+export const telegramReviewTools = restrictedTools(
   new Set([...researchTools, "ask_question", "no_reply"])
 );
 
-function telegramTools(
-  allowedTools: ReadonlySet<string>
+export const personalReviewTools = restrictedTools(
+  new Set([
+    "exa_search",
+    "openrouter_web_search",
+    "web_search",
+    "web_fetch",
+    "search_filings",
+    "read_filing",
+    "finish-personal-review",
+  ]),
+  true
+);
+
+function restrictedTools(
+  allowedTools: ReadonlySet<string>,
+  requireTool = false
 ): LanguageModelMiddleware {
   return {
     async transformParams({ params }) {
@@ -45,8 +59,15 @@ function telegramTools(
         choice?.type === "tool" &&
         !tools?.some((tool) => tool.name === choice.toolName)
       )
-        throw new Error("This tool is unavailable to this Telegram worker.");
-      return { ...params, tools };
+        throw new Error("This tool is unavailable to this research worker.");
+      return {
+        ...params,
+        tools,
+        ...(requireTool &&
+          (!choice || choice.type === "auto") && {
+            toolChoice: { type: "required" as const },
+          }),
+      };
     },
     async wrapGenerate({ doGenerate, params }) {
       const result = await doGenerate();
@@ -82,6 +103,6 @@ function checkToolPart(
     ((part.type === "tool-input-start" || part.type === "tool-call") &&
       (part.providerExecuted || !names.includes(part.toolName ?? "")))
   ) {
-    throw new Error("This tool is unavailable to this Telegram worker.");
+    throw new Error("This tool is unavailable to this research worker.");
   }
 }

@@ -5,23 +5,22 @@ import {
   db,
   personalReviewRuns as runs,
   personalReviewScopes as scopes,
-  webChatDeliveredTurns,
   workspaceMemberships,
 } from "@db";
 import {
   reviewContactDecisionSchema,
   type ReviewContactDecision,
 } from "@shared/personal-memory/review-contact";
-import type { AccessScope } from "@shared/identity/access-scope";
 import type { PersonalReviewContext } from "@shared/personal-memory/review";
+import {
+  hasReviewEvidence,
+  reviewEvidencePassages,
+} from "@shared/personal-memory/review-research";
 import {
   lockMemoryOwner,
   type PersonalMemoryTransaction,
 } from "./personal-memory-ordering";
-import {
-  loadPersonalReviewContext,
-  retainsReviewEvidence,
-} from "./personal-review-context";
+import { readOpenReview } from "./personal-review-context";
 import { publishReviewContact } from "./review-publications";
 
 const minute = 60_000;
@@ -59,7 +58,6 @@ function due(namespace: string, now: Date) {
 
 async function readInput(
   tx: PersonalMemoryTransaction,
-  scope: AccessScope,
   row: typeof runs.$inferSelect,
   now: Date
 ) {
@@ -71,46 +69,17 @@ async function readInput(
     !row.decision.checkPlan
   )
     return { status: "superseded" as const };
-  const { namespace, scopeKey } = row;
-  const { sessionId, turnId, answerExcerpt } = researchResult.baseline;
-  const context = await loadPersonalReviewContext(
-    tx,
-    { namespace, scope, scopeKey },
-    now
-  );
-  if (!context) {
-    // An unresolved or opaque foreground exchange cannot be used as a basis.
-    // If the original receipt itself has gone, erase eligibility permanently.
-    const [origin] = await tx
-      .select({ id: webChatDeliveredTurns.turnId })
-      .from(webChatDeliveredTurns)
-      .where(
-        and(
-          eq(webChatDeliveredTurns.namespace, namespace),
-          eq(webChatDeliveredTurns.workspaceId, scope.workspaceId),
-          eq(webChatDeliveredTurns.userId, scope.userId),
-          eq(webChatDeliveredTurns.scopeKey, scopeKey),
-          eq(webChatDeliveredTurns.sessionId, sessionId),
-          eq(webChatDeliveredTurns.turnId, turnId)
-        )
-      )
-      .limit(1);
-    return { status: origin ? ("defer" as const) : ("superseded" as const) };
-  }
-  const turn = context.turns.find(
-    (t) => t.sessionId === sessionId && t.turnId === turnId
-  );
+  const input = await readOpenReview(tx, row, now);
+  if (input.status !== "ready") return input;
   if (
-    !turn ||
-    !turn.answers.some((answer) => answer.includes(answerExcerpt)) ||
-    !turn.question.includes(row.decision.checkPlan.userExcerpt) ||
-    !retainsReviewEvidence(context, row.evidenceRefs)
+    researchResult.baseline.sessionId !== input.turn.sessionId ||
+    researchResult.baseline.turnId !== input.turn.turnId ||
+    researchResult.baseline.answerExcerpt !==
+      input.decision.checkPlan.answerExcerpt
   )
     return { status: "superseded" as const };
   return {
-    status: "ready" as const,
-    turn,
-    context,
+    ...input,
     researchResult,
     researchFinishedAt: row.researchFinishedAt,
     reviewedAt: row.reviewedAt,
@@ -161,7 +130,7 @@ export async function claimPersonalReviewContact(
       .limit(1)
       .for("update");
     if (!row) return null;
-    const input = await readInput(tx, scope, row, now);
+    const input = await readInput(tx, row, now);
     if (input.status !== "ready") {
       const attempts = row.contactAttempts + 1;
       await tx
@@ -235,7 +204,7 @@ export async function finishPersonalReviewContact(
       .limit(1)
       .for("update");
     if (!row) return false;
-    const input = await readInput(tx, job.scope, row, now);
+    const input = await readInput(tx, row, now);
     if (
       input.status !== "ready" ||
       contactBasis(input.context) !== contactBasis(job.context)
@@ -268,10 +237,8 @@ export async function finishPersonalReviewContact(
         draft.turnId !== input.turn.turnId ||
         !supporting?.question.includes(timing.userQuote) ||
         !step?.source ||
-        !step.values.length ||
-        ![step.observation, ...step.excerpts].some((s) =>
-          s.includes(evidence.quote)
-        ) ||
+        !hasReviewEvidence(step) ||
+        !reviewEvidencePassages(step).some((s) => s.includes(evidence.quote)) ||
         draft.sourceUrls.length !== 1 ||
         draft.sourceUrls[0] !== step.source.url
       )

@@ -354,3 +354,37 @@ it("compares a previously published finding and excludes dreaming cues based on 
     .where(eq(schema.personalNotes.id, noteId));
   expect((await read())?.dreams).toEqual([]);
 });
+
+it("recognizes a delegated task's retained origin on another discovery page", async () => {
+  const later = {
+    ...direct,
+    turnId: "later",
+    originMessageIds: ["message:next"],
+    deliveredAt: at(10),
+  };
+  await database.insert(schema.webChatDeliveredTurns).values([direct, later]);
+  const task = await createChatTask(alice, {
+    chatSessionId: origin.sessionId,
+    originMessageId: "next:user",
+    originText: later.question,
+    title: "Later task",
+    revision: 1,
+  });
+  await database
+    .update(schema.chatTasks)
+    .set({
+      status: "completed",
+      finishedAt: at(12),
+      result: "The new filing is available.",
+    })
+    .where(eq(schema.chatTasks.id, task.id));
+  const batch = () =>
+    Database.db.transaction((tx) =>
+      loadPersonalReviewContext(tx, owner, at(30), { batch: [origin] })
+    );
+  expect((await batch())?.turns.map((t) => t.turnId)).toEqual([origin.turnId]);
+  await database
+    .delete(schema.webChatDeliveredTurns)
+    .where(eq(schema.webChatDeliveredTurns.turnId, later.turnId));
+  expect((await batch())?.turns).toEqual([]);
+});

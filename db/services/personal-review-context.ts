@@ -1,5 +1,24 @@
-import { reviewChannel } from "./webchat-pilot";
-import { and, desc, eq, gt, inArray, isNotNull, or, sql } from "drizzle-orm";
+import { reviewedDelivery } from "./delivered-turn-retention";
+import { createHash } from "node:crypto";
+import { reviewChannel, telegramReviewEnabled } from "./webchat-pilot";
+import {
+  and,
+  asc,
+  not,
+  desc,
+  eq,
+  gt,
+  gte,
+  exists,
+  inArray,
+  isNotNull,
+  or,
+  notExists,
+  lte,
+  sql,
+  type SQL,
+} from "drizzle-orm";
+import { alias } from "drizzle-orm/pg-core";
 import {
   agentSessions,
   chats,
@@ -62,7 +81,7 @@ export function reviewEvidenceRefs(context: ReviewEvidence) {
   };
 }
 
-export function retainsReviewEvidence(
+function retainsReviewEvidence(
   context: ReviewEvidence,
   evidence: typeof runs.$inferSelect.evidenceRefs
 ) {
@@ -100,11 +119,167 @@ type Receipt = Pick<
   | "deliveredAt"
 >;
 
+type ReviewReceiptId = Pick<Receipt, "sessionId" | "turnId">;
+
+function ownedReviewSession(tx: PersonalMemoryTransaction, scope: AccessScope) {
+  return exists(
+    tx
+      .select({ id: agentSessions.sessionId })
+      .from(agentSessions)
+      .innerJoin(
+        chats,
+        and(
+          eq(chats.sessionId, agentSessions.sessionId),
+          eq(chats.workspaceId, scope.workspaceId),
+          eq(chats.channel, reviewChannel(scope))
+        )
+      )
+      .where(
+        and(
+          eq(agentSessions.sessionId, delivered.sessionId),
+          eq(agentSessions.workspaceId, scope.workspaceId),
+          eq(agentSessions.createdByUserId, scope.userId)
+        )
+      )
+  );
+}
+
+function reviewReceiptIds(receipts: readonly ReviewReceiptId[]) {
+  if (!receipts.length) return sql`false`;
+  return or(
+    ...Object.entries(Object.groupBy(receipts, (row) => row.sessionId)).map(
+      ([sessionId, rows]) =>
+        and(
+          eq(delivered.sessionId, sessionId),
+          inArray(
+            delivered.turnId,
+            (rows ?? []).map((row) => row.turnId)
+          )
+        )
+    )
+  );
+}
+
+// Both periodic selection and an admitted investigation use the same closure
+// boundary. A legacy close without a named question cannot cancel a sibling.
+function closingReview(
+  tx: PersonalMemoryTransaction,
+  job: Owner,
+  origin: SQL,
+  question: SQL,
+  reviewedAt: Date | SQL
+) {
+  const closing = alias(runs, "closing_review");
+  const sibling = alias(runs, "sibling_review");
+  const otherQuestion = tx
+    .select({ id: sibling.id })
+    .from(sibling)
+    .where(
+      and(
+        eq(sibling.namespace, job.namespace),
+        eq(sibling.workspaceId, job.scope.workspaceId),
+        eq(sibling.userId, job.scope.userId),
+        eq(sibling.scopeKey, job.scopeKey),
+        lte(sibling.reviewedAt, closing.reviewedAt),
+        sql`${sibling.decision}->>'action' = 'investigate' and ${sibling.decision}->'origin' = ${origin} and ${sibling.decision}->>'question' <> ${question}`
+      )
+    );
+  const named = sql`${closing.decision}->>'question' = ${question}`;
+  return tx
+    .select({ id: closing.id })
+    .from(closing)
+    .where(
+      and(
+        eq(closing.namespace, job.namespace),
+        eq(closing.workspaceId, job.scope.workspaceId),
+        eq(closing.userId, job.scope.userId),
+        eq(closing.scopeKey, job.scopeKey),
+        gte(closing.reviewedAt, reviewedAt),
+        sql`${closing.decision}->'origin' = ${origin}`,
+        or(
+          and(
+            sql`${closing.decision}->>'action' = 'close'`,
+            or(
+              named,
+              and(
+                sql`${closing.decision}->>'question' is null`,
+                notExists(otherQuestion)
+              )
+            )
+          ),
+          and(sql`${closing.contactDecision}->>'action' = 'close'`, named)
+        )
+      )
+    );
+}
+
+export async function discoveryReceipts(
+  tx: PersonalMemoryTransaction,
+  job: Owner,
+  limit: number,
+  periodic = false
+) {
+  // With no new input, the daily check can revisit a retained question which
+  // actually has a prior proposal or wait. A generic wait creates no new origin.
+  const unresolved = tx
+    .select({ id: runs.id })
+    .from(runs)
+    .where(
+      and(
+        member(runs, job),
+        eq(runs.namespace, job.namespace),
+        sql`${runs.decision}->>'action' in ('investigate','wait')
+      and ${runs.decision}->'origin'->>'sessionId' = ${delivered.sessionId}
+      and ${runs.decision}->'origin'->>'turnId' = ${delivered.turnId}
+      and coalesce(${runs.researchState}, '') not in ('superseded','duplicate')
+      and coalesce(${runs.contactDecision}->>'action','') <> 'close'`,
+        notExists(
+          closingReview(
+            tx,
+            job,
+            sql`${runs.decision}->'origin'`,
+            sql`${runs.decision}->>'question'`,
+            sql`${runs.reviewedAt}`
+          )
+        )
+      )
+    );
+  return tx
+    .select({ sessionId: delivered.sessionId, turnId: delivered.turnId })
+    .from(delivered)
+    .where(
+      and(
+        member(delivered, job),
+        eq(delivered.namespace, job.namespace),
+        ownedReviewSession(tx, job.scope),
+        periodic ? exists(unresolved) : not(reviewedDelivery(tx)),
+        telegramReviewEnabled(
+          job.namespace,
+          delivered.userId,
+          delivered.workspaceId,
+          delivered.deliveredAt
+        )
+      )
+    )
+    .orderBy(
+      periodic ? desc(delivered.deliveredAt) : asc(delivered.deliveredAt),
+      delivered.sessionId,
+      delivered.turnId
+    )
+    .limit(limit);
+}
+
 export async function loadPersonalReviewContext(
   tx: PersonalMemoryTransaction,
   job: Owner,
-  now: Date
+  now: Date,
+  window?: Date | { batch: readonly ReviewReceiptId[] }
 ): Promise<PersonalReviewContext | null> {
+  const since = window instanceof Date ? window : undefined;
+  const batch = window && !(window instanceof Date) ? window.batch : undefined;
+  const ineligible = batch
+    ? { turns: [], findings: [], notes: [], dreams: [], previous: [] }
+    : null;
   const { scope, namespace } = job;
   const owned = and(member(delivered, job), eq(delivered.namespace, namespace));
   const [pending] = await tx
@@ -120,7 +295,27 @@ export async function loadPersonalReviewContext(
     .limit(1);
   if (pending) return null;
 
-  const latest = await tx
+  // A later opaque exchange may have withdrawn any earlier question. Apply the
+  // barrier across the whole owner even when discovery is paging older receipts.
+  const [opaque] = batch
+    ? await tx
+        .select({ deliveredAt: delivered.deliveredAt })
+        .from(delivered)
+        .where(
+          and(
+            owned,
+            ownedReviewSession(tx, scope),
+            or(
+              eq(delivered.question, ""),
+              sql`cardinality(${delivered.originMessageIds})=0`,
+              sql`jsonb_array_length(${delivered.answers})=0 and ${delivered.turnId} not like 'task:%'`
+            )
+          )
+        )
+        .orderBy(desc(delivered.deliveredAt))
+        .limit(1)
+    : [];
+  const history = tx
     .select({
       sessionId: delivered.sessionId,
       turnId: delivered.turnId,
@@ -131,25 +326,27 @@ export async function loadPersonalReviewContext(
       deliveredAt: delivered.deliveredAt,
     })
     .from(delivered)
-    .innerJoin(
-      agentSessions,
+    .where(
       and(
-        eq(agentSessions.sessionId, delivered.sessionId),
-        eq(agentSessions.workspaceId, scope.workspaceId),
-        eq(agentSessions.createdByUserId, scope.userId)
+        owned,
+        telegramReviewEnabled(
+          namespace,
+          delivered.userId,
+          delivered.workspaceId,
+          delivered.deliveredAt
+        ),
+        ownedReviewSession(tx, scope),
+        since && gte(delivered.deliveredAt, since),
+        batch && reviewReceiptIds(batch),
+        opaque && gt(delivered.deliveredAt, opaque.deliveredAt)
       )
     )
-    .innerJoin(
-      chats,
-      and(
-        eq(chats.sessionId, delivered.sessionId),
-        eq(chats.workspaceId, scope.workspaceId),
-        eq(chats.channel, reviewChannel(scope))
-      )
-    )
-    .where(owned)
-    .orderBy(desc(delivered.deliveredAt), delivered.sessionId, delivered.turnId)
-    .limit(8);
+    .orderBy(
+      desc(delivered.deliveredAt),
+      delivered.sessionId,
+      delivered.turnId
+    );
+  const latest = await (window ? history : history.limit(8));
   // An opaque answer may contain a correction or a withdrawal. Only later,
   // independently attributable exchanges can start a new review.
   const barrier = latest.find(
@@ -163,7 +360,7 @@ export async function loadPersonalReviewContext(
   let usable = latest.filter(
     (r) => !barrier || r.deliveredAt > barrier.deliveredAt
   );
-  if (!usable.length) return null;
+  if (!usable.length) return ineligible;
 
   const sessions = [...new Set(usable.map((r) => r.sessionId))];
   const taskOwner = and(
@@ -184,16 +381,39 @@ export async function loadPersonalReviewContext(
   const taskSource = sql<string>`coalesce(${tasks.groupOriginMessageId}, ${tasks.originMessageId})`;
   const related = (receipts: Receipt[]) =>
     or(
-      ...receipts.map((r) =>
-        and(
-          eq(tasks.chatSessionId, r.sessionId),
-          inArray(
-            taskSource,
-            r.originMessageIds.map((id) => id.slice(8) + ":user")
+      ...Object.entries(Object.groupBy(receipts, (r) => r.sessionId)).map(
+        ([sessionId, group]) =>
+          and(
+            eq(tasks.chatSessionId, sessionId),
+            inArray(
+              taskSource,
+              (group ?? []).flatMap((r) =>
+                r.originMessageIds.map((id) => id.slice(8) + ":user")
+              )
+            )
           )
-        )
       )
     );
+  const taskReceipt = alias(delivered, "retained_task_origin");
+  // Other pages may own the receipt for a later task in the same thread.
+  const outsideReview = batch
+    ? notExists(
+        tx
+          .select({ id: taskReceipt.turnId })
+          .from(taskReceipt)
+          .where(
+            and(
+              eq(taskReceipt.namespace, namespace),
+              eq(taskReceipt.workspaceId, scope.workspaceId),
+              eq(taskReceipt.userId, scope.userId),
+              eq(taskReceipt.scopeKey, job.scopeKey),
+              eq(taskReceipt.sessionId, tasks.chatSessionId),
+              sql`${taskReceipt.question} <> '' and right(${taskSource}, 5) = ':user' and ('message:' || left(${taskSource}, -5)) = any(${taskReceipt.originMessageIds})`,
+              opaque && gt(taskReceipt.deliveredAt, opaque.deliveredAt)
+            )
+          )
+      )
+    : sql`not (${related(usable)})`;
   const [unretained] = await tx
     .select({ at: tasks.finishedAt })
     .from(tasks)
@@ -202,7 +422,7 @@ export async function loadPersonalReviewContext(
         taskOwner,
         eq(tasks.status, "completed"),
         isNotNull(tasks.finishedAt),
-        sql`not (${related(usable)})`
+        outsideReview
       )
     )
     .orderBy(desc(tasks.finishedAt), tasks.id)
@@ -210,9 +430,9 @@ export async function loadPersonalReviewContext(
   if (unretained?.at) {
     const at = unretained.at;
     usable = usable.filter((r) => r.deliveredAt > at);
-    if (!usable.length) return null;
+    if (!usable.length) return ineligible;
   }
-  const completed = await tx
+  const completedQuery = tx
     .select({
       id: tasks.id,
       revision: tasks.revision,
@@ -230,10 +450,12 @@ export async function loadPersonalReviewContext(
         isNotNull(tasks.finishedAt)
       )
     )
-    .orderBy(desc(tasks.finishedAt), tasks.id)
-    .limit(9);
+    .orderBy(desc(tasks.finishedAt), tasks.id);
+  const completed = await (since || batch
+    ? completedQuery
+    : completedQuery.limit(9));
   if (
-    completed.length > 8 ||
+    (!window && completed.length > 8) ||
     completed.some(
       (t) =>
         !t.result ||
@@ -243,7 +465,7 @@ export async function loadPersonalReviewContext(
         (t.followUp && !mayRetainWebChatText(t.followUp))
     )
   )
-    return null;
+    return ineligible;
 
   const taskReplies: PersonalReviewContext["findings"] = completed.flatMap(
     (t) =>
@@ -258,6 +480,10 @@ export async function loadPersonalReviewContext(
           ]
         : []
   );
+  // The privacy barrier above is evaluated newest first. Present a discovery
+  // batch in delivery order; the history query already breaks timestamp ties.
+  if (batch)
+    usable.sort((a, b) => a.deliveredAt.getTime() - b.deliveredAt.getTime());
   const turns: PersonalReviewContext["turns"] = [];
   for (const { relatedNoteIds: _, deliveredAt, ...r } of usable) {
     const answer = r.turnId.startsWith("task:")
@@ -265,10 +491,11 @@ export async function loadPersonalReviewContext(
           (t) => t.id === r.turnId && t.sessionId === r.sessionId
         )
       : undefined;
-    if (!r.answers.length && !answer) return null;
+    if (!r.answers.length && !answer) return ineligible;
     // A finished worker may have both a direct-turn and a task receipt for the
     // same user message. Keep the authentic conversational origin if available.
     if (
+      !since &&
       answer &&
       usable.some(
         (other) =>
@@ -284,7 +511,7 @@ export async function loadPersonalReviewContext(
       deliveredAt: deliveredAt.toISOString(),
     });
   }
-  if (!turns.length) return null;
+  if (!turns.length) return ineligible;
   const filingPublications = tx
     .select({
       id: findings.id,
@@ -305,27 +532,28 @@ export async function loadPersonalReviewContext(
       and(
         member(findings, job),
         eq(findings.namespace, namespace),
-        or(
-          ...usable.map((r) =>
-            and(
-              eq(findings.sessionId, r.sessionId),
-              or(
-                inArray(
-                  findings.originMessageId,
-                  r.originMessageIds.map((id) => id.slice(8) + ":user")
-                ),
-                r.relatedNoteIds.length
-                  ? inArray(findings.noteId, r.relatedNoteIds)
-                  : undefined,
-                gt(findings.createdAt, r.deliveredAt)
+        since
+          ? gte(findings.createdAt, since)
+          : or(
+              ...usable.map((r) =>
+                and(
+                  eq(findings.sessionId, r.sessionId),
+                  or(
+                    inArray(
+                      findings.originMessageId,
+                      r.originMessageIds.map((id) => id.slice(8) + ":user")
+                    ),
+                    r.relatedNoteIds.length
+                      ? inArray(findings.noteId, r.relatedNoteIds)
+                      : undefined,
+                    gt(findings.createdAt, r.deliveredAt)
+                  )
+                )
               )
             )
-          )
-        )
       )
     )
-    .orderBy(desc(findings.createdAt), findings.id)
-    .limit(9);
+    .orderBy(desc(findings.createdAt), findings.id);
   const reviews = retainedReviewPublications(
     tx,
     namespace,
@@ -341,23 +569,24 @@ export async function loadPersonalReviewContext(
     })
     .from(reviews)
     .where(
-      or(
-        ...usable.map((r) =>
-          and(
-            eq(reviews.sessionId, r.sessionId),
-            or(
-              inArray(
-                reviews.originMessageId,
-                r.originMessageIds.map((id) => id.slice(8) + ":user")
-              ),
-              gt(reviews.createdAt, r.deliveredAt)
+      since
+        ? gte(reviews.createdAt, since)
+        : or(
+            ...usable.map((r) =>
+              and(
+                eq(reviews.sessionId, r.sessionId),
+                or(
+                  inArray(
+                    reviews.originMessageId,
+                    r.originMessageIds.map((id) => id.slice(8) + ":user")
+                  ),
+                  gt(reviews.createdAt, r.deliveredAt)
+                )
+              )
             )
           )
-        )
-      )
     )
-    .orderBy(desc(reviews.createdAt), reviews.id)
-    .limit(9);
+    .orderBy(desc(reviews.createdAt), reviews.id);
   // A delivered chart is already part of the investor's knowledge. Its
   // private source lasts only as long as the retained exchange and enrollment.
   const chartReplies = tx
@@ -378,32 +607,33 @@ export async function loadPersonalReviewContext(
         eq(chartPublications.workspaceId, scope.workspaceId),
         eq(chartPublications.userId, scope.userId),
         eq(chartPublications.scopeKey, job.scopeKey),
-        or(
-          ...usable.map((r) =>
-            and(
-              eq(chartPublications.sessionId, r.sessionId),
-              or(
-                eq(chartPublications.originTurnId, r.turnId),
-                gt(chartPublications.createdAt, r.deliveredAt)
+        since
+          ? gte(chartPublications.createdAt, since)
+          : or(
+              ...usable.map((r) =>
+                and(
+                  eq(chartPublications.sessionId, r.sessionId),
+                  or(
+                    eq(chartPublications.originTurnId, r.turnId),
+                    gt(chartPublications.createdAt, r.deliveredAt)
+                  )
+                )
               )
             )
-          )
-        )
       )
     )
-    .orderBy(desc(chartPublications.createdAt), chartPublications.id)
-    .limit(9);
+    .orderBy(desc(chartPublications.createdAt), chartPublications.id);
   const [filingRows, reviewRows, chartRows] = await Promise.all([
-    filingPublications,
-    reviewPublications,
-    chartReplies,
+    window ? filingPublications : filingPublications.limit(9),
+    window ? reviewPublications : reviewPublications.limit(9),
+    window ? chartReplies : chartReplies.limit(9),
   ]);
   const published = [...filingRows, ...reviewRows, ...chartRows];
   if (
-    published.length > 8 ||
+    (!window && published.length > 8) ||
     published.some((r) => !mayRetainWebChatText(r.text))
   )
-    return null;
+    return ineligible;
   const publications = [
     ...taskReplies,
     ...published.map((r) => ({
@@ -417,6 +647,14 @@ export async function loadPersonalReviewContext(
       b.deliveredAt.localeCompare(a.deliveredAt) || a.id.localeCompare(b.id)
   );
 
+  if (since)
+    return {
+      turns,
+      findings: publications,
+      notes: [],
+      dreams: [],
+      previous: [],
+    };
   const contextNotes = await reviewNotes(tx, job, usable);
   const noteVersions = new Map(contextNotes.map((n) => [n.id, n.revision]));
   const insights = contextNotes.length
@@ -544,6 +782,132 @@ export async function loadPersonalReviewContext(
     previous,
     research,
   };
+}
+
+export function reviewOriginBasis(
+  turn: PersonalReviewContext["turns"][number]
+) {
+  return (
+    "origin:" +
+    createHash("sha256")
+      .update(
+        JSON.stringify([
+          turn.sessionId,
+          turn.turnId,
+          turn.deliveredAt,
+          turn.originMessageIds,
+          turn.question,
+          turn.answers,
+        ])
+      )
+      .digest("hex")
+  );
+}
+
+// An admitted question is anchored in its retained delivery. Rebuild subsequent
+// conversation independently of the discovery window (including across threads).
+export async function readOpenReview(
+  tx: PersonalMemoryTransaction,
+  row: typeof runs.$inferSelect,
+  now: Date
+) {
+  if (row.decision.action !== "investigate" || !row.decision.checkPlan)
+    return { status: "superseded" as const };
+  const decision = { ...row.decision, checkPlan: row.decision.checkPlan };
+  const { origin, checkPlan } = decision;
+  const job = {
+    namespace: row.namespace,
+    scopeKey: row.scopeKey,
+    scope: { workspaceId: row.workspaceId, userId: row.userId },
+  };
+  const [receipt] = await tx
+    .select({ at: delivered.deliveredAt, sources: delivered.originMessageIds })
+    .from(delivered)
+    .where(
+      and(
+        member(delivered, job),
+        eq(delivered.namespace, row.namespace),
+        eq(delivered.sessionId, origin.sessionId),
+        eq(delivered.turnId, origin.turnId)
+      )
+    )
+    .limit(1);
+  const ref = row.evidenceRefs.turns.find(
+    (t) => t.sessionId === origin.sessionId && t.turnId === origin.turnId
+  );
+  if (
+    !receipt ||
+    !ref ||
+    !ref.sourceIds.every((id) => receipt.sources.includes(id))
+  )
+    return { status: "superseded" as const };
+
+  const [closed] = await closingReview(
+    tx,
+    job,
+    sql`${JSON.stringify(origin)}::jsonb`,
+    sql`${decision.question}::text`,
+    row.reviewedAt
+  ).limit(1);
+  if (closed) return { status: "superseded" as const };
+
+  // A saved note or interpretation can be corrected without its delivery moving.
+  const [noteRows, dreamRows] = await Promise.all([
+    row.evidenceRefs.notes.length
+      ? tx
+          .select({ id: notes.id, revision: notes.revision })
+          .from(notes)
+          .where(
+            and(
+              member(notes, job),
+              isNotNull(notes.content),
+              inArray(
+                notes.id,
+                row.evidenceRefs.notes.map((n) => n.id)
+              )
+            )
+          )
+      : [],
+    row.evidenceRefs.dreams.length
+      ? tx
+          .select({ id: dreams.id, revision: dreams.revision })
+          .from(dreams)
+          .where(
+            and(
+              member(dreams, job),
+              eq(dreams.dismissed, false),
+              isNotNull(dreams.content),
+              inArray(
+                dreams.id,
+                row.evidenceRefs.dreams.map((d) => d.id)
+              )
+            )
+          )
+      : [],
+  ]);
+  if (
+    !row.evidenceRefs.notes.every((n) =>
+      noteRows.some((r) => r.id === n.id && r.revision === n.revision)
+    ) ||
+    !row.evidenceRefs.dreams.every((d) =>
+      dreamRows.some((r) => r.id === d.id && r.revision === d.revision)
+    )
+  )
+    return { status: "superseded" as const };
+  const context = await loadPersonalReviewContext(tx, job, now, receipt.at);
+  if (!context) return { status: "defer" as const };
+  const turn = context.turns.find(
+    (t) => t.turnId === origin.turnId && t.sessionId === origin.sessionId
+  );
+  if (
+    !turn ||
+    (row.researchBasis?.startsWith("origin:") &&
+      row.researchBasis !== reviewOriginBasis(turn)) ||
+    !turn.question.includes(checkPlan.userExcerpt) ||
+    !turn.answers.some((a) => a.includes(checkPlan.answerExcerpt))
+  )
+    return { status: "superseded" as const };
+  return { status: "ready" as const, context, turn, decision };
 }
 
 async function reviewNotes(

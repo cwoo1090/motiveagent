@@ -10,6 +10,7 @@ import { sessions } from "eve/server";
 import type { ToolContext } from "eve/tools";
 import { z } from "zod";
 import { deliveredText } from "@agent/lib/content-text";
+import { readEvidenceReferences } from "@agent/lib/evidence-references";
 import { evidenceQuestionsSchema } from "@agent/lib/evidence-questions";
 import { documentReadByCall } from "@agent/lib/filings/filing-evidence";
 import { filingPassageRuns } from "@agent/lib/filings/passage-runs";
@@ -18,6 +19,7 @@ import { invitedTelegramPrincipal } from "@agent/lib/telegram-principal";
 import { resolveModeValue } from "@agent/lib/mode";
 import {
   credentialText,
+  mayRetainWebChatText,
   privateDetails,
   publicPageUrl,
   requestsNoRetention,
@@ -126,12 +128,13 @@ function readFilingEvidence(call: CallObservation, sessionId: string) {
 function publicFetchPassages(
   call: CallObservation,
   sessionId: string,
-  origin: CallObservation = call
+  origin: CallObservation = call,
+  page:
+    | (z.infer<typeof fetchedPage> & { evidence?: unknown })
+    | undefined = fetchedPage.safeParse(call.output).data
 ): PublicSource[] {
-  const output = fetchedPage.safeParse(call.output);
   const observedAt = origin.endedAt;
-  if (call.outcome !== "completed" || !observedAt || !output.success) return [];
-  const page = output.data;
+  if (call.outcome !== "completed" || !observedAt || !page) return [];
   const input = fetchInput.safeParse(call.input);
   const requestedUrl = input.success ? publicPageUrl(input.data.url) : null;
   const url = publicPageUrl(page.url);
@@ -141,9 +144,13 @@ function publicFetchPassages(
     page.content.startsWith("Request failed with status code:")
   )
     return [];
-  const passages = webEvidence(page, page.focus).excerpts.filter(
-    (text) => !credentialText.test(text)
-  );
+  const excerpts =
+    page.evidence === undefined
+      ? webEvidence(page, page.focus).excerpts
+      : readEvidenceReferences(sessionId, call.callId, url, page.evidence).map(
+          (item) => item.passage
+        );
+  const passages = excerpts.filter((text) => !credentialText.test(text));
   return passages.map((text) => ({
     kind: "tool_result",
     sessionId,
@@ -224,21 +231,21 @@ const workerFetchStamp = fetchedPage.extend({
   fetchScope: workerFetchScopeSchema,
 });
 
+// New review reads carry the bounded passages actually displayed by the tool,
+// even when the underlying document is too large for a personal note.
+const reviewFetchStamp = workerFetchStamp.extend({
+  content: z.string().min(1),
+  evidence: z.unknown().optional(),
+});
+
 const workerFetchRequest = fetchInput.extend({
   format: z.enum(["markdown", "text", "html"]).default("markdown"),
   timeout: z.number().default(30),
   reuseFetchedPage: z.boolean().optional(),
 });
 
-// Only citations that made it into the winning answer can be written back.
 // Document identity excludes the browser's text-fragment highlight.
-export function captureWorkerPublicSources(
-  view: SessionView,
-  sessionId: string,
-  taskId: string,
-  revision: number,
-  answer: string
-): PublicSource[] {
+function citedDocuments(answer: string) {
   const cited = new Map<string, string[]>();
   for (const match of answer.matchAll(
     /https:\/\/(?:[^\s<>"`()\]]|\([^\s<>"`()]*\))+/gu
@@ -253,39 +260,55 @@ export function captureWorkerPublicSources(
       highlights.push(...new URLSearchParams(directive).getAll("text"));
     cited.set(key, highlights);
   }
-  if (!cited.size) return [];
+  return cited;
+}
+
+// Only successful public reads stamped by the tools for this assignment qualify.
+// Chat memory supplies citation filters. Private reviews attach the actual reads.
+export function workerPublicDocuments(
+  view: SessionView,
+  sessionId: string,
+  taskId: string,
+  revision: number | string,
+  cited?: ReadonlyMap<string, string[]>
+) {
+  if (cited?.size === 0) return [];
   const byDocument = new Map<string, PublicSource[]>();
   const fresh = new Map<
     string,
     { call: CallObservation; request: string; content: string }
   >();
-  function keepCited(
+  function keepRead(
     url: string,
     alternative: string,
     readPassages: () => PublicSource[]
   ) {
     const links = [url, alternative]
       .map((key) =>
-        cited.get(key.replaceAll("(", "%28").replaceAll(")", "%29"))
+        cited?.get(key.replaceAll("(", "%28").replaceAll(")", "%29"))
       )
       .filter((items) => items !== undefined);
-    if (!links.length) return;
+    if (cited && !links.length) return;
     const highlights = links.flat();
     const passages = readPassages().filter(
       (source) =>
-        !privateDetails.test(source.text) &&
+        (cited
+          ? !privateDetails.test(source.text)
+          : mayRetainWebChatText(source.text) && mayRetainWebChatText(url)) &&
         (!highlights.length ||
           highlights.some((quote) => source.text.includes(quote)))
     );
-    if (!passages.length) return;
+    const first = passages[0];
+    if (!first) return;
+    const key = cited ? url : JSON.stringify([url, first.observedAt]);
     // Across focuses, favor the most recent read without duplicating a passage.
     const unique = new Map<string, PublicSource>();
-    for (const source of [...passages, ...(byDocument.get(url) ?? [])]) {
+    for (const source of [...passages, ...(byDocument.get(key) ?? [])]) {
       if (!unique.has(source.text)) unique.set(source.text, source);
       if (unique.size === 7) break;
     }
-    byDocument.delete(url);
-    byDocument.set(url, [...unique.values()]);
+    byDocument.delete(key);
+    byDocument.set(key, [...unique.values()]);
   }
   for (const call of calls(view, { kind: "tool" })) {
     if (call.name === "read_filing" || call.name === "search_filings") {
@@ -296,7 +319,7 @@ export function captureWorkerPublicSources(
         scope?.taskId === taskId &&
         scope.revision === String(revision)
       )
-        keepCited(
+        keepRead(
           filing.document.url,
           filing.document.documentUrl,
           () => filing.sources
@@ -304,7 +327,9 @@ export function captureWorkerPublicSources(
       continue;
     }
     if (call.name !== "web_fetch") continue;
-    const stamp = workerFetchStamp.safeParse(call.output);
+    const stamp = (cited ? workerFetchStamp : reviewFetchStamp).safeParse(
+      call.output
+    );
     const requested = workerFetchRequest.safeParse(call.input);
     if (
       call.outcome !== "completed" ||
@@ -345,15 +370,31 @@ export function captureWorkerPublicSources(
       fresh.set(call.callId, { call, request: key, content: page.content });
     }
 
-    keepCited(url, requestedUrl, () =>
-      publicFetchPassages(call, sessionId, origin)
+    keepRead(url, requestedUrl, () =>
+      publicFetchPassages(call, sessionId, origin, cited ? undefined : page)
     );
   }
 
+  return [...byDocument.values()].toReversed();
+}
+
+export function captureWorkerPublicSources(
+  view: SessionView,
+  sessionId: string,
+  taskId: string,
+  revision: number | string,
+  answer: string
+): PublicSource[] {
+  const documents = workerPublicDocuments(
+    view,
+    sessionId,
+    taskId,
+    revision,
+    citedDocuments(answer)
+  ).slice(0, 7);
   // Cover distinct cited disclosures before including a second passage from one.
   const sources: PublicSource[] = [];
   let chars = 0;
-  const documents = [...byDocument.values()].toReversed().slice(0, 7);
   const count = Math.max(0, ...documents.map((group) => group.length));
   for (let index = 0; index < count; index++) {
     for (const group of documents) {

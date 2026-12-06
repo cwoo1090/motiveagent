@@ -8,7 +8,7 @@ import * as schema from "@db/schema";
 import {
   claimPersonalReview,
   preparePersonalReview,
-  finishPersonalReview,
+  finishPersonalReview as finishReviewBatch,
   failPersonalReview,
   registerPersonalReviewScope,
   erasePersonalReviewHistory,
@@ -127,6 +127,15 @@ async function claim(at: number) {
   return job;
 }
 
+function finishPersonalReview(
+  job: Parameters<typeof finishReviewBatch>[0],
+  prepared: Parameters<typeof finishReviewBatch>[1],
+  selected: PersonalReviewDecision | null,
+  now: Date
+) {
+  return finishReviewBatch(job, prepared, selected && [selected], now);
+}
+
 async function decideAt(at: number, value: PersonalReviewDecision) {
   const job = await claim(at);
   const prepared = await preparePersonalReview(job, minute(at));
@@ -147,7 +156,7 @@ const source = {
   filingDate: "2025-02-01",
   retrievedAt: minute(32).toISOString(),
 };
-const observed: ReviewResearchResult = {
+const observed = {
   ...held,
   status: "completed",
   summary: "Cash rose.",
@@ -183,7 +192,7 @@ const observed: ReviewResearchResult = {
       observation: "Cash rose from 101 to 125.",
     },
   ],
-};
+} satisfies ReviewResearchResult;
 const preview = {
   action: "send_now",
   reason: "The investor is considering earnings.",
@@ -201,7 +210,9 @@ const preview = {
   evidence: { stepIndex: 0, quote: "Cash rose from 101 to 125." },
 } satisfies ReviewContactDecision;
 
-async function finishResearchForContact(result = observed) {
+async function finishResearchForContact(
+  result: ReviewResearchResult = observed
+) {
   await enroll();
   await decideAt(31, staged);
   const research = await claimPersonalReviewResearch(namespace, minute(31));
@@ -211,6 +222,108 @@ async function finishResearchForContact(result = observed) {
   );
   return research;
 }
+
+it("keeps a completed private report with no eligible source out of the contact queue", async () => {
+  const report = {
+    ...held,
+    method: "public_research",
+    status: "completed",
+    summary: "No additional disclosure was identified.",
+    limitation: "The search index is incomplete.",
+    steps: [],
+  } satisfies ReviewResearchResult;
+  await finishResearchForContact(report);
+  expect(await claimPersonalReviewContact(namespace, minute(33))).toBeNull();
+  expect(await database.select().from(schema.personalReviewRuns)).toMatchObject(
+    [{ researchState: "completed", researchResult: report, contactState: null }]
+  );
+  expect(
+    await database.select().from(schema.webChatReviewPublications)
+  ).toHaveLength(0);
+});
+
+it.each(["send_now", "use_on_return"] as const)(
+  "keeps worker findings private until the contact decision is %s",
+  async (action) => {
+    vi.mocked(canEnrollForReview).mockReturnValue(true);
+    await database.insert(schema.webChatPilotEnrollments).values({
+      ...scope,
+      namespace,
+      enrolledAt: minute(0),
+    });
+    const url = "https://www.sec.gov/Archives/example.htm";
+    const quote = "The quarterly report was filed on February 1.";
+    const observation = "The worker says the filing was late.";
+    const research = await finishResearchForContact({
+      ...observed,
+      method: "public_research",
+      summary: "Private interpretation.",
+      steps: [
+        {
+          tool: "public_source_read",
+          source: { url, retrievedAt: minute(32).toISOString() },
+          excerpts: ["Company heading.", quote],
+          values: [],
+          calculation: null,
+        },
+      ],
+    });
+    expect(
+      await database.select().from(schema.webChatReviewPublications)
+    ).toHaveLength(0);
+    const job = await claimPersonalReviewContact(namespace, minute(33));
+    if (!job)
+      throw new Error("Missing contact assessment for worker evidence.");
+    const draft = {
+      ...preview,
+      draft: { ...preview.draft, text: quote, sourceUrls: [url] },
+    };
+    await expect(
+      finishPersonalReviewContact(
+        job,
+        { ...draft, evidence: { stepIndex: 0, quote: observation } },
+        minute(33)
+      )
+    ).rejects.toThrow("verified source");
+    expect(
+      await finishPersonalReviewContact(
+        job,
+        action === "send_now"
+          ? { ...draft, evidence: { stepIndex: 0, quote } }
+          : {
+              action,
+              reason: "Keep for a later conversation.",
+              draft: null,
+              evidence: null,
+              timing: null,
+            },
+        minute(33)
+      )
+    ).toBe(true);
+    const publications = await database
+      .select({
+        id: schema.webChatReviewPublications.id,
+        sourceUrl: schema.webChatReviewPublications.sourceUrl,
+        sourceLabel: schema.webChatReviewPublications.sourceLabel,
+        text: schema.webChatReviewPublications.text,
+        evidence: schema.webChatReviewPublications.evidence,
+      })
+      .from(schema.webChatReviewPublications);
+    expect(publications).toMatchObject(
+      action === "send_now"
+        ? [
+            {
+              id: research.runId,
+              sourceUrl: url,
+              sourceLabel: "www.sec.gov",
+              text: quote,
+              evidence: { summary: quote, steps: [{ observation: quote }] },
+            },
+          ]
+        : []
+    );
+  }
+);
 
 it.each(["completed", "held"] as const)(
   "admits a verified %s result once, grounds its private draft, and keeps visible history intact",
@@ -564,7 +677,7 @@ it("keeps an old unstaged proposal historical; a new staged check runs once and 
   expect(await database.select().from(schema.webChatFindings)).toHaveLength(0);
 });
 
-it("reclaims a crashed worker, retries a transient failure and discards a late comparison after user activity", async () => {
+it("reclaims a crashed worker and accepts a retried comparison after unrelated user activity", async () => {
   await enroll();
   await decideAt(31, staged);
   const stale = await claimPersonalReviewResearch(namespace, minute(31));
@@ -579,13 +692,110 @@ it("reclaims a crashed worker, retries a transient failure and discards a late c
   expect(await claimPersonalReviewResearch(namespace, minute(66))).toBeNull();
   const retried = await claimPersonalReviewResearch(namespace, minute(67));
   if (!retried) throw new Error("Missing retry.");
-  await addReceipt("withdrawn", 68);
+  await addReceipt("later-exchange", 68);
   expect(await finishPersonalReviewResearch(retried, held, minute(69))).toBe(
-    false
+    true
   );
   expect(await database.select().from(schema.personalReviewRuns)).toMatchObject(
-    [{ researchState: "superseded", researchResult: null }]
+    [{ researchState: "held", researchResult: held }]
   );
+});
+
+it("retains independently queued questions and checks subsequent turns beyond the discovery window", async () => {
+  await enroll();
+  const job = await claim(31);
+  const prepared = await preparePersonalReview(job, minute(31));
+  const second = {
+    ...staged,
+    question: "Was a previously missing filing submitted?",
+    checkPlan: {
+      ...staged.checkPlan,
+      kind: "other" as const,
+      firstComparison: "Read the new filing.",
+    },
+  };
+  expect(
+    await finishReviewBatch(job, prepared, [staged, second, second], minute(31))
+  ).toBe(true);
+  await recordWebChatDeliveredTurns(
+    namespace,
+    scope,
+    key,
+    session,
+    Array.from({ length: 21 }, (_, i) => ({
+      turnId: "later-" + String(i),
+      originMessageIds: ["message:later-" + String(i)],
+      relatedNoteIds: [],
+      question:
+        i === 0
+          ? "Stop checking cash flow."
+          : "How did the oil price change today?",
+      answers: ["Here is today's update."],
+      deliveredAt: minute(32 + i),
+    }))
+  );
+  const cash = await claimPersonalReviewResearch(namespace, minute(54));
+  if (!cash) throw new Error("Missing first candidate");
+  expect(cash.decision.question).toBe(staged.question);
+  expect(
+    cash.context.turns.some((t) => t.question === "Stop checking cash flow.")
+  ).toBe(true);
+  expect(await claimPersonalReviewResearch(namespace, minute(54))).toBeNull();
+  const closed = {
+    action: "close",
+    reason: "The user withdrew the cash check.",
+    draft: null,
+    timing: null,
+    evidence: null,
+  } as const;
+  await finishPersonalReviewResearch(cash, closed, minute(54));
+  const filing = await claimPersonalReviewResearch(namespace, minute(55));
+  if (!filing) throw new Error("Missing independent filing check.");
+  expect(filing.turn.turnId).toBe("earnings");
+  expect(filing.decision.question).toBe(second.question);
+  await finishPersonalReviewResearch(filing, observed, minute(55));
+  const contact = await claimPersonalReviewContact(namespace, minute(56));
+  expect(contact?.turn.turnId).toBe("earnings");
+  expect(contact?.context.turns[0]?.turnId).toBe("later-20");
+  expect(await claimPersonalReviewResearch(namespace, minute(56))).toBeNull();
+  expect(await database.select().from(schema.personalReviewRuns)).toEqual(
+    expect.arrayContaining([
+      expect.objectContaining({ id: cash.runId, contactDecision: closed }),
+      expect.objectContaining({ researchState: "duplicate" }),
+    ])
+  );
+});
+
+it("closes only the named question before contact even when a sibling shares its original message", async () => {
+  await enroll();
+  const second = {
+    ...staged,
+    question: "Has the supplier signed the order?",
+    checkPlan: {
+      ...staged.checkPlan,
+      kind: "other" as const,
+      firstComparison: "Look up the supplier contract.",
+    },
+  };
+  const review = await claim(31);
+  await finishReviewBatch(
+    review,
+    await preparePersonalReview(review, minute(31)),
+    [staged, second],
+    minute(31)
+  );
+  const first = await claimPersonalReviewResearch(namespace, minute(32));
+  if (!first) throw new Error("Missing first check.");
+  await finishPersonalReviewResearch(first, observed, minute(32));
+  await decideAt(1471, {
+    action: "close",
+    origin: staged.origin,
+    question: staged.question,
+    reason: "Already answered.",
+  });
+  expect(await claimPersonalReviewContact(namespace, minute(1472))).toBeNull();
+  const sibling = await claimPersonalReviewResearch(namespace, minute(1472));
+  expect(sibling?.decision.question).toBe(second.question);
 });
 
 it("invalidates a queued comparison on later closure even when the original delivered evidence is unchanged", async () => {
@@ -857,4 +1067,239 @@ it("backfills a previously active WebChat owner from retained answers without re
   expect(
     await database.select().from(schema.personalReviewScopes)
   ).toHaveLength(1);
+});
+
+it("drains more than a session's retention window, retries atomically, and admits a genuinely late receipt once", async () => {
+  await registerPersonalReviewScope(namespace, scope, key, session, minute(0));
+  const receipts = Array.from({ length: 35 }, (_, i) => {
+    const id = "turn-" + String(i).padStart(2, "0");
+    return {
+      turnId: id,
+      originMessageIds: ["message:" + id],
+      relatedNoteIds: [],
+      question: "Check the public filing for " + id,
+      answers: ["The document is pending."],
+      deliveredAt: new Date(minute(1).getTime() + Math.floor(i / 2)),
+    };
+  });
+  await recordWebChatDeliveredTurns(
+    namespace,
+    scope,
+    key,
+    session,
+    receipts.toReversed()
+  );
+  const wait = {
+    action: "wait",
+    origin: null,
+    reason: "No filing yet.",
+    condition: "A new filing.",
+  } as const;
+  const firstJob = await claim(32);
+  const firstBatch = await preparePersonalReview(firstJob, minute(32));
+  await expect(
+    finishReviewBatch(
+      firstJob,
+      firstBatch,
+      [
+        wait,
+        {
+          ...decision,
+          origin: { sessionId: "foreign", turnId: "unknown" },
+        },
+      ],
+      minute(32)
+    )
+  ).rejects.toThrow("origin");
+  const progress = await database.select().from(schema.personalReviewedTurns);
+  expect(progress).toHaveLength(0);
+  expect(firstBatch.context?.turns.map((t) => t.turnId)).toEqual(
+    receipts.map((r) => r.turnId)
+  );
+  expect(
+    await finishReviewBatch(firstJob, firstBatch, [wait], minute(32))
+  ).toBe(true);
+  expect(
+    await finishReviewBatch(firstJob, firstBatch, [wait], minute(32))
+  ).toBe(false);
+  expect(
+    await database.select().from(schema.personalReviewedTurns)
+  ).toHaveLength(35);
+  expect(
+    await database.select().from(schema.webChatDeliveredTurns)
+  ).toHaveLength(24);
+  expect(await claimPersonalReview(namespace, minute(37))).toBeNull();
+  const first = receipts[0];
+  if (!first) throw new Error("Missing fixture");
+  await recordWebChatDeliveredTurns(namespace, scope, key, session, [
+    first,
+    {
+      ...first,
+      turnId: "late",
+      originMessageIds: ["message:late"],
+      deliveredAt: minute(0),
+    },
+  ]);
+  const late = await claim(70);
+  const input = await preparePersonalReview(late, minute(70));
+  expect(input.context?.turns.map((t) => t.turnId)).toEqual(["late"]);
+  await finishReviewBatch(late, input, [wait], minute(70));
+  expect(
+    await database.select().from(schema.personalReviewedTurns)
+  ).toHaveLength(36);
+});
+
+it("splits long complete exchanges to fit the reviewer input budget", async () => {
+  await registerPersonalReviewScope(namespace, scope, key, session, minute(0));
+  const answer = "The filing contains a complete answer. "
+    .repeat(130)
+    .slice(0, 4_600);
+  await recordWebChatDeliveredTurns(
+    namespace,
+    scope,
+    key,
+    session,
+    Array.from({ length: 18 }, (_, i) => ({
+      turnId: String(i),
+      originMessageIds: ["message:" + String(i)],
+      relatedNoteIds: [],
+      question: "What was reported?",
+      answers: [answer],
+      deliveredAt: minute(1 + i),
+    }))
+  );
+  const job = await claim(48);
+  const batch = await preparePersonalReview(job, minute(48));
+  expect(batch.context?.turns.map((t) => t.turnId)).toEqual(
+    Array.from({ length: 13 }, (_, i) => String(i))
+  );
+  expect(batch.context?.turns.every((t) => t.answers[0] === answer)).toBe(true);
+  await finishReviewBatch(
+    job,
+    batch,
+    [
+      {
+        action: "wait",
+        origin: null,
+        reason: "Await news",
+        condition: "New data",
+      },
+    ],
+    minute(48)
+  );
+  const next = await claim(49);
+  expect(
+    (await preparePersonalReview(next, minute(49))).context?.turns.map(
+      (t) => t.turnId
+    )
+  ).toEqual(["13", "14", "15", "16", "17"]);
+});
+
+it("retries a busy page and fences an earlier conversation behind a newer opaque page", async () => {
+  await enroll();
+  const job = await claim(31);
+  await database.insert(schema.webChatDeliveredTurns).values({
+    ...scope,
+    scopeKey: key,
+    namespace,
+    sessionId: session,
+    turnId: "pending:new",
+    originMessageIds: [],
+    relatedNoteIds: [],
+    question: "",
+    answers: [],
+    deliveredAt: minute(30),
+  });
+  const pending = await preparePersonalReview(job, minute(31));
+  expect(pending.context).toBeNull();
+  expect(await finishReviewBatch(job, pending, null, minute(31))).toBe(false);
+  expect(
+    await database.select().from(schema.personalReviewedTurns)
+  ).toHaveLength(0);
+  const clear = await claim(61);
+  const expired = await preparePersonalReview(clear, minute(61));
+  expect(expired.context).toBeNull();
+  expect(await finishReviewBatch(clear, expired, null, minute(61))).toBe(true);
+  expect(await database.select().from(schema.personalReviewRuns)).toHaveLength(
+    0
+  );
+  await addReceipt("new", 62);
+  const retry = await claim(92);
+  expect(
+    (await preparePersonalReview(retry, minute(92))).context?.turns.map(
+      (t) => t.turnId
+    )
+  ).toEqual(["new"]);
+});
+
+it("backfills only retained receipt identities recorded by earlier reviews", async () => {
+  await enroll();
+  await decideAt(31, staged);
+  await addReceipt("unread", 32);
+  await database.delete(schema.personalReviewedTurns);
+  const migration = await readFile(
+    new URL(
+      "../migrations/0051_review_discovery_progress.sql",
+      import.meta.url
+    ),
+    "utf8"
+  );
+  const statement = migration.split("--> statement-breakpoint").at(-1);
+  if (!statement) throw new Error("Missing backfill");
+  await client.exec(statement);
+  await client.exec(statement);
+  expect(
+    await database
+      .select({ id: schema.personalReviewedTurns.turnId })
+      .from(schema.personalReviewedTurns)
+  ).toEqual([{ id: "earnings" }]);
+  const next = await claim(62);
+  expect(
+    (await preparePersonalReview(next, minute(62))).context?.turns.map(
+      (t) => t.turnId
+    )
+  ).toEqual(["unread"]);
+});
+
+it("preserves an admitted question and a later withdrawal while discovery drains and prunes", async () => {
+  await finishResearchForContact();
+  const messages = Array.from({ length: 32 }, (_, i) => ({
+    turnId: "new-subject-" + String(i),
+    originMessageIds: ["message:new-subject-" + String(i)],
+    relatedNoteIds: [],
+    question:
+      i === 0
+        ? "Stop the earnings investigation."
+        : "What changed in oil prices?",
+    answers: ["Understood."],
+    deliveredAt: minute(34 + i),
+  }));
+  await recordWebChatDeliveredTurns(namespace, scope, key, session, messages);
+  const wait = {
+    action: "wait",
+    origin: null,
+    reason: "No new check",
+    condition: "New filing",
+  } as const;
+  const job = await claim(96);
+  const prepared = await preparePersonalReview(job, minute(96));
+  expect(prepared.context?.turns).toHaveLength(32);
+  await finishReviewBatch(job, prepared, [wait], minute(96));
+  const contact = await claimPersonalReviewContact(namespace, minute(100));
+  expect(contact?.turn.turnId).toBe("earnings");
+  expect(contact?.context.turns.map((t) => t.question)).toContain(
+    messages[0]?.question
+  );
+});
+
+it("does not manufacture new candidates on a daily tick after an untargeted wait", async () => {
+  await enroll();
+  await decideAt(31, {
+    action: "wait",
+    origin: null,
+    reason: "Nothing to investigate",
+    condition: "Another question",
+  });
+  const tick = await claim(1471);
+  expect((await preparePersonalReview(tick, minute(1471))).context).toBeNull();
 });

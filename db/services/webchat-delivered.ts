@@ -9,7 +9,6 @@ import {
   isNotNull,
   gt,
   lt,
-  not,
   notExists,
   or,
   sql,
@@ -26,9 +25,15 @@ import {
   personalMemoryWatermarks,
   personalNotes,
   personalReviewScopes,
+  personalReviewedTurns,
   webChatPilotEnrollments,
   webChatDeliveredTurns as delivered,
 } from "@db";
+import {
+  ownedDeliveredTurns,
+  pruneReviewedDeliveries,
+  reviewedDelivery,
+} from "./delivered-turn-retention";
 import { canEnrollForReview, reviewChannel } from "./webchat-pilot";
 import { mayRetainWebChatText } from "@shared/personal-memory/retention";
 import type { ChatTaskMemoryHandoff } from "@shared/personal-memory/schema";
@@ -52,15 +57,6 @@ type DeliveredTurn = Pick<
   | "deliveredAt"
   | "chartId"
 >;
-
-function owner(namespace: string, scope: AccessScope, scopeKey: string) {
-  return and(
-    eq(delivered.namespace, namespace),
-    eq(delivered.workspaceId, scope.workspaceId),
-    eq(delivered.userId, scope.userId),
-    eq(delivered.scopeKey, scopeKey)
-  );
-}
 
 async function enrolledNamespace(
   executor: Pick<typeof db, "select">,
@@ -176,10 +172,28 @@ export async function markWebChatTurnPending(
       .from(delivered)
       .where(
         and(
-          owner(namespace, scope, scopeKey),
+          ownedDeliveredTurns(namespace, scope, scopeKey),
           eq(delivered.sessionId, sessionId),
           inArray(delivered.turnId, [turnId, `settled:${turnId}`])
         )
+      )
+      .union(
+        tx
+          .select({ id: personalReviewedTurns.turnId })
+          .from(personalReviewedTurns)
+          .where(
+            and(
+              eq(personalReviewedTurns.namespace, namespace),
+              eq(personalReviewedTurns.workspaceId, scope.workspaceId),
+              eq(personalReviewedTurns.userId, scope.userId),
+              eq(personalReviewedTurns.scopeKey, scopeKey),
+              eq(personalReviewedTurns.sessionId, sessionId),
+              inArray(personalReviewedTurns.turnId, [
+                turnId,
+                `settled:${turnId}`,
+              ])
+            )
+          )
       );
     if (
       (await enrolledNamespace(
@@ -277,7 +291,7 @@ export async function precedingDeliveredChart(
     .from(delivered)
     .where(
       and(
-        owner(namespace, scope, scopeKey),
+        ownedDeliveredTurns(namespace, scope, scopeKey),
         eq(delivered.sessionId, sessionId),
         lt(delivered.deliveredAt, before)
       )
@@ -390,7 +404,7 @@ export async function recordWebChatDeliveredTurns(
     }
     await tx.delete(delivered).where(
       and(
-        owner(namespace, scope, scopeKey),
+        ownedDeliveredTurns(namespace, scope, scopeKey),
         eq(delivered.sessionId, sessionId),
         inArray(
           delivered.turnId,
@@ -468,56 +482,20 @@ export async function recordWebChatDeliveredTurns(
           and ${delivered.question}=excluded.question and ${delivered.answers}=excluded.answers and ${delivered.originMessageIds}=excluded.origin_message_ids
           and ${delivered.deliveredAt}=excluded.delivered_at and (${delivered.chartId} is null or ${delivered.chartId}=excluded.chart_id)`,
       })
-      .returning({ at: delivered.deliveredAt });
-    if (inserted.length)
+      .returning({
+        at: delivered.deliveredAt,
+        reviewed: sql<boolean>`${reviewedDelivery(tx)}`,
+      });
+    const newDeliveries = inserted.filter((row) => !row.reviewed);
+    if (newDeliveries.length)
       await touchPersonalReview(
         tx,
         namespace,
         scope,
         scopeKey,
-        new Date(Math.max(...inserted.map((row) => row.at.getTime())))
+        new Date(Math.max(...newDeliveries.map((row) => row.at.getTime())))
       );
-    // Keep origin receipts as long as a live note cites that actual user message.
-    const old = await tx
-      .select({ turnId: delivered.turnId })
-      .from(delivered)
-      .where(
-        and(
-          owner(namespace, scope, scopeKey),
-          eq(delivered.sessionId, sessionId),
-          not(
-            exists(
-              tx
-                .select({ id: personalNotes.id })
-                .from(personalNotes)
-                .where(
-                  and(
-                    eq(personalNotes.workspaceId, scope.workspaceId),
-                    eq(personalNotes.userId, scope.userId),
-                    eq(personalNotes.scopeKey, scopeKey),
-                    isNotNull(personalNotes.content),
-                    sql`((${personalNotes.questionOrigin}->>'sessionId' = ${delivered.sessionId} and ${personalNotes.questionOrigin}->>'sourceId'=ANY(${delivered.originMessageIds})) or exists (select 1 from jsonb_array_elements(${personalNotes.content}->'sources') as src
-             where src->>'kind' = 'user_message' and src->>'sessionId' = ${delivered.sessionId} and src->>'sourceId' = ANY(${delivered.originMessageIds})))`
-                  )
-                )
-            )
-          )
-        )
-      )
-      .orderBy(desc(delivered.deliveredAt), desc(delivered.turnId))
-      .offset(24)
-      .limit(32);
-    if (old.length)
-      await tx.delete(delivered).where(
-        and(
-          owner(namespace, scope, scopeKey),
-          eq(delivered.sessionId, sessionId),
-          inArray(
-            delivered.turnId,
-            old.map((row) => row.turnId)
-          )
-        )
-      );
+    await pruneReviewedDeliveries(tx, namespace, scope, scopeKey, sessionId);
   });
 }
 
@@ -562,7 +540,7 @@ export async function retainFinishedTaskDelivery(
       .from(delivered)
       .where(
         and(
-          owner(namespace, scope, selection.scopeKey),
+          ownedDeliveredTurns(namespace, scope, selection.scopeKey),
           eq(delivered.sessionId, sessionId),
           arrayContains(delivered.originMessageIds, [
             handoff.userSource.sourceId,
@@ -595,8 +573,11 @@ export async function retainFinishedTaskDelivery(
       deliveredAt: at,
     })
     .onConflictDoNothing()
-    .returning({ at: delivered.deliveredAt });
-  if (inserted)
+    .returning({
+      at: delivered.deliveredAt,
+      reviewed: sql<boolean>`${reviewedDelivery(tx)}`,
+    });
+  if (inserted && !inserted.reviewed)
     await touchPersonalReview(
       tx,
       namespace,
@@ -638,6 +619,24 @@ export async function eraseWebChatDeliveredForNote(
       turnId: delivered.turnId,
     });
   if (!removed.length) return;
+  await tx
+    .delete(personalReviewedTurns)
+    .where(
+      and(
+        eq(personalReviewedTurns.workspaceId, scope.workspaceId),
+        eq(personalReviewedTurns.userId, scope.userId),
+        eq(personalReviewedTurns.scopeKey, scopeKey),
+        or(
+          ...removed.map((row) =>
+            and(
+              eq(personalReviewedTurns.namespace, row.namespace),
+              eq(personalReviewedTurns.sessionId, row.sessionId),
+              eq(personalReviewedTurns.turnId, row.turnId)
+            )
+          )
+        )
+      )
+    );
   // A short follow-up can refer to a chart from the previous turn. Erase its
   // derived chart binding and private work while retaining its own conversation.
   const detached = await tx
@@ -705,7 +704,7 @@ export async function readWebChatDeliveredContext(
     .from(delivered)
     .where(
       and(
-        owner(namespace, scope, scopeKey),
+        ownedDeliveredTurns(namespace, scope, scopeKey),
         sql`${delivered.turnId} like 'pending:%'`,
         gt(delivered.deliveredAt, new Date(Date.now() - activeTurnMs))
       )
@@ -728,7 +727,7 @@ export async function readWebChatDeliveredContext(
     linked: sql<boolean>`(${directLink})`,
   };
   const readable = and(
-    owner(namespace, scope, scopeKey),
+    ownedDeliveredTurns(namespace, scope, scopeKey),
     exists(
       tx
         .select({ id: agentSessions.sessionId })
@@ -767,7 +766,7 @@ export async function readWebChatDeliveredContext(
         .from(delivered)
         .where(
           and(
-            owner(namespace, scope, scopeKey),
+            ownedDeliveredTurns(namespace, scope, scopeKey),
             eq(delivered.sessionId, chatTasks.chatSessionId),
             sql`${delivered.turnId} = 'task:' || ${chatTasks.id}::text || ':' || ${chatTasks.revision}::text`,
             arrayContains(delivered.relatedNoteIds, [noteId])

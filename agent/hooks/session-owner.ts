@@ -18,12 +18,13 @@ export default defineHook({
   events: {
     async "session.started"(_event, ctx) {
       const initiator = ctx.session.auth.initiator;
-      if (initiator)
+      if (initiator && initiator.authenticator !== "personal-review-worker")
         await claimOwnedSession(scopeFromPrincipal(initiator), ctx.session.id);
     },
     async "delivery.consumed"(_event, ctx) {
       const initiator = ctx.session.auth.initiator;
-      if (!initiator) return;
+      if (!initiator || initiator.authenticator === "personal-review-worker")
+        return;
       const scope = scopeFromPrincipal(initiator);
       const sessionId = ctx.session.id;
       const channel =
