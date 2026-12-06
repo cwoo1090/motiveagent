@@ -26,6 +26,7 @@ describe("request proxy", () => {
   it.each([
     ["/telegram/vault", "GET"],
     ["/telegram/vault", "HEAD"],
+    ["/telegram/vault/submit/vault.connectExisting", "POST"],
     ["/telegram/vault/submit/vault.create", "POST"],
     ["/telegram/vault/submit/vault.import", "POST"],
     ["/telegram/browser", "GET"],
@@ -74,6 +75,7 @@ describe("request proxy", () => {
   });
 
   it.each([
+    ["/telegram/vault/submit/vault.connectExisting", "GET"],
     ["/telegram/vault/submit/vault.create", "GET"],
     ["/telegram/vault/submit/vault.delete", "POST"],
     ["/telegram/vault", "POST"],

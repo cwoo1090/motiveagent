@@ -13,6 +13,7 @@ export async function proxy(request: NextRequest) {
       pathname === "/telegram/schedule/items") ||
     (request.method === "POST" &&
       (pathname === "/telegram/browser/session" ||
+        pathname === "/telegram/vault/submit/vault.connectExisting" ||
         pathname === "/telegram/vault/submit/vault.create" ||
         pathname === "/telegram/vault/submit/vault.import")) ||
     (request.method === "GET" && isTelegramGoogleCallback(request.nextUrl)) ||
