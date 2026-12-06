@@ -2,69 +2,22 @@
 
 대상은 Vercel `Motive / motive-bot`, 운영 주소는 `https://motive-bot.vercel.app`, 봇은 `@motivetesttestbot`이다. 저장소 루트에서 다음 명령을 실행한다. `status`는 Telegram 설정을 조회하고, `prepare`는 수신기를 검사한다. 두 명령 모두 사용자에게 메시지를 보내지 않는다.
 
-## 전환 준비
+## 운영 배포
 
-`TELEGRAM_BOT_TOKEN`과 `TELEGRAM_WEBHOOK_SECRET_TOKEN`을 운영 프로젝트와 동일한 비밀 저장소에서 환경변수로 주입한다. 철우님의 Mac에서 최초 파일럿의 자격증명을 사용할 때는 zsh에서 아래처럼 읽는다. 비밀값을 교체했다면 운영 비밀 저장소의 값을 사용한다.
+Vercel의 운영 브랜치는 GitHub `cwoo1090/motiveagent`의 `main`이다. 운영 변경은 `main`에 반영하여 Vercel Git 연동으로 배포한다. OpenInstinct upstream 변경은 필요한 커밋만 골라 가져온다.
 
-```zsh
-set +x
-pilot_dir="$HOME/.local/state/openinstinct/telegram-phone-runtime"
-export TELEGRAM_BOT_TOKEN TELEGRAM_WEBHOOK_SECRET_TOKEN TELEGRAM_PILOT_CHAT_ID
-TELEGRAM_BOT_TOKEN="$(security find-generic-password -s motive-telegram-pilot -a motivetesttestbot -w)"
-TELEGRAM_WEBHOOK_SECRET_TOKEN="$(<"$pilot_dir/webhook-secret")"
-TELEGRAM_PILOT_CHAT_ID="$(jq -er '.userId' "$pilot_dir/pair.json")"
+## 웹훅 점검과 복구
+
+`TELEGRAM_BOT_TOKEN`과 `TELEGRAM_WEBHOOK_SECRET_TOKEN`을 운영 프로젝트와 동일한 비밀 저장소에서 환경변수로 주입한 뒤 실행한다.
+
+```sh
 python3 scripts/telegram-pilot/webhook.py status
 python3 scripts/telegram-pilot/webhook.py prepare
 ```
 
-`prepare`가 운영 health의 `ready`, 서명 없는 POST의 401, 서명한 빈 POST의 200을 확인해야 한다. 운영 웹훅 주소에 로그인 화면이나 리디렉션이 나타나면 대상 별칭과 배포 보호 설정을 점검한다.
+`status`는 웹훅 대상이 `production`인지와 대기 업데이트 수를 보여준다. `prepare`는 운영 health의 `ready`, 서명 없는 POST의 401, 서명한 빈 POST의 200을 확인한다.
 
-## 첫 전환
-
-1. 페어링된 사용자가 마지막 질문의 답을 받았는지 확인하고 잠깐 입력을 멈춘다. `status`에서 미처리 업데이트가 0건인지 확인한다. 기존 차트 뷰어와 터널은 이전 메시지의 링크를 계속 서비스한다.
-2. 아래 명령으로 현재 수신기의 잠금과 PID를 확인하고 수신기만 일시 정지한다. 로컬 앱은 계속 실행되므로 접수된 작업이 마무리될 수 있다. `lsof`가 한 개의 node 프로세스를 찾고 해당 프로세스의 작업 디렉터리가 기존 텔레그램 파일럿 checkout인지 확인한다.
-
-   ```zsh
-   tmux -L motive-phone-live list-panes -a -F '#{session_name} #{pane_pid}'
-   relay_pid="$(lsof -t "$pilot_dir/pair.json.lock")"
-   ps -p "$relay_pid" -o pid=,comm=
-   lsof -a -p "$relay_pid" -d cwd
-   kill -STOP "$relay_pid"
-   ```
-
-3. 운영 웹훅을 등록한다. 도구는 메시지와 승인 버튼 콜백을 구독하고 동시 전달 수를 1로 설정한다. 대기 업데이트는 보존한다. 등록 도중 네트워크가 끊기면 `status`로 실제 대상을 읽고 다음 동작을 결정한다.
-
-   ```zsh
-   python3 scripts/telegram-pilot/webhook.py set
-   python3 scripts/telegram-pilot/webhook.py status
-   ```
-
-4. 아래 실사용 검증을 진행한다. 성공 후 일시 정지한 relay는 종료 신호를 받은 뒤 재개하여 종료할 수 있게 한다. 로컬 런처는 relay 종료 시 자체 개발 서버와 함께 종료된다. `lsof "$pilot_dir/pair.json.lock"`에 열린 파일이 없어야 한다.
-
-   ```zsh
-   kill -TERM "$relay_pid" && kill -CONT "$relay_pid"
-   unset TELEGRAM_BOT_TOKEN TELEGRAM_WEBHOOK_SECRET_TOKEN TELEGRAM_PILOT_CHAT_ID
-   ```
-
-## 복구
-
-첫 계정만 사용 중이고 로컬 수신기로 돌아가야 하면 같은 환경에서 다음을 실행한다. 등록 여부가 불확실할 때도 삭제 결과와 상태 확인 후에 폴링을 재개한다. `remove`는 이 프로젝트의 웹훅만 해제하며 대기 업데이트를 보존한다.
-
-```zsh
-python3 scripts/telegram-pilot/webhook.py remove
-python3 scripts/telegram-pilot/webhook.py status
-```
-
-`polling`이 표시되면 잠금 파일의 소유자가 일시 정지해 둔 relay인지 확인한 뒤 `kill -CONT "$relay_pid"`를 실행한다. 이미 종료한 경우 최초 파일럿 Mac에서 아래와 같이 다시 실행한다. health 200, 잠금 파일의 소유 프로세스, 실제 다음 질문의 답변까지 확인한다.
-
-```zsh
-tmux -L motive-phone-live new-session -d -s live \
-  "$HOME/.nvm/versions/node/v24.22.3/bin/node" "$pilot_dir/launch.mjs" live
-curl --fail --silent http://127.0.0.1:4387/eve/v1/health
-lsof "$pilot_dir/pair.json.lock"
-```
-
-두 번째 사용자를 초대한 후에는 기존 단일 계정용 relay가 다른 사용자의 업데이트를 무시하고 오프셋을 진행한다. 이 단계의 복구 대상은 같은 DB·초대 목록을 사용하는 검증된 Vercel 배포다. 웹훅은 운영 별칭을 유지하고 배포만 롤백한다. 운영에 생성한 예약은 Vercel에서 계속 실행되므로 수신 경로를 로컬로 되돌릴 때는 테스트로 생성한 예약의 상태도 확인한다.
+배포에 문제가 있으면 Vercel에서 이전 정상 배포로 롤백하고 웹훅 점검을 다시 실행한다. 운영 웹훅을 다시 등록해야 할 때는 `python3 scripts/telegram-pilot/webhook.py set`을 실행하고 `status`로 확인한다. 등록은 대기 업데이트를 보존하고 메시지와 승인 버튼 콜백을 구독한다.
 
 ## 테스트 사용자 초대
 
