@@ -11,6 +11,7 @@ const applicationEnvironment = [
   "LINQ_*",
   "LINK_*",
   "MARKET_QUOTE_*",
+  "TOSS_API_EGRESS_IP",
   "TELEGRAM_*",
   "DART_API_KEY",
   "MOTIVE_DART_RESEARCH",
