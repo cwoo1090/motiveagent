@@ -1,0 +1,1 @@
+ALTER TABLE "chat_tasks" ADD COLUMN "follow_up" text;

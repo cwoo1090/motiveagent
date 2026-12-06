@@ -17,6 +17,8 @@ import {
 } from "@web/components/ai-elements/question";
 import { Alert, AlertDescription, AlertTitle } from "@web/components/ui/alert";
 import { Button } from "@web/components/ui/button";
+import { readBrowserInputPrompt } from "@shared/browser/live-view";
+import { BrowserLiveView } from "./live-view";
 import type { RespondToAgentInput } from "./types";
 
 export function QuestionRequest({
@@ -35,6 +37,10 @@ export function QuestionRequest({
   );
   const hasOptions = options.length > 0;
   const acceptsFreeform = request.allowFreeform === true || !hasOptions;
+  const browserInput = readBrowserInputPrompt(request.title, request.prompt);
+  const prompt = browserInput?.prompt ?? request.prompt;
+  const open =
+    canRespond && interaction.status !== "settled" && answer === undefined;
 
   const submitResponse = ({ selectedValues, text }: QuestionResponse) =>
     onAnswers([{ interactionId, optionId: selectedValues[0], text }]);
@@ -45,17 +51,24 @@ export function QuestionRequest({
         selectedValues: answer?.optionId ? [answer.optionId] : [],
         text: answer?.text ?? "",
       }}
-      disabled={
-        !canRespond || interaction.status === "settled" || answer !== undefined
-      }
+      disabled={!open}
       onSubmit={submitResponse}
     >
-      <QuestionPrompt>{request.prompt}</QuestionPrompt>
+      <QuestionPrompt
+        className={browserInput ? "whitespace-pre-line" : undefined}
+      >
+        {prompt}
+      </QuestionPrompt>
+      {browserInput && open ? (
+        <BrowserLiveView
+          key={browserInput.liveViewUrl}
+          controlLabel="브라우저에서 직접 입력"
+          title="브라우저 직접 입력"
+          url={browserInput.liveViewUrl}
+        />
+      ) : null}
       {hasOptions ? (
-        <QuestionOptions
-          className="flex-col items-stretch"
-          aria-label={request.prompt}
-        >
+        <QuestionOptions className="flex-col items-stretch" aria-label={prompt}>
           {options.map((option) => (
             <QuestionOption
               className="justify-start text-left"
@@ -75,7 +88,12 @@ export function QuestionRequest({
         </QuestionOptions>
       ) : null}
       {acceptsFreeform ? (
-        <QuestionInput aria-label="Answer" placeholder="Type your answer…" />
+        <QuestionInput
+          aria-label={browserInput ? "채팅 답장" : "Answer"}
+          placeholder={
+            browserInput ? "필요한 정보를 입력해 주세요" : "Type your answer…"
+          }
+        />
       ) : null}
       {answer ? (
         <QuestionDescription>
@@ -85,7 +103,7 @@ export function QuestionRequest({
         <QuestionDescription>No longer needs an answer.</QuestionDescription>
       ) : (
         <QuestionActions>
-          <QuestionSubmit>Answer</QuestionSubmit>
+          <QuestionSubmit>{browserInput ? "보내기" : "Answer"}</QuestionSubmit>
         </QuestionActions>
       )}
     </Question>

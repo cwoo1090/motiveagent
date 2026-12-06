@@ -2,7 +2,7 @@
 
 import { useEveAgent } from "eve/react";
 import { useRouter } from "next/navigation";
-import { useRef } from "react";
+import { useRef, useState } from "react";
 import {
   PromptInput,
   PromptInputBody,
@@ -13,6 +13,7 @@ import {
   PromptInputTools,
 } from "@web/components/ai-elements/prompt-input";
 import { chatTitle, messageContent } from "../../_lib/message-input";
+import { TypingIndicator } from "../../_components/typing-indicator";
 import { api } from "@web/trpc/client";
 
 export function NewChat() {
@@ -20,6 +21,7 @@ export function NewChat() {
   const { mutateAsync: saveChat } = api.chats.save.useMutation();
   const pendingTitle = useRef<string | undefined>(undefined);
   const isSubmitting = useRef(false);
+  const [showTyping, setShowTyping] = useState(false);
   const navigationStarted = useRef(false);
   const agent = useEveAgent({
     onSessionChange(session) {
@@ -48,26 +50,31 @@ export function NewChat() {
       return;
     }
     isSubmitting.current = true;
+    setShowTyping(true);
     pendingTitle.current = chatTitle(message);
     try {
       await agent.send(messageContent(message));
     } finally {
       isSubmitting.current = false;
+      setShowTyping(false);
     }
   };
 
   return (
-    <PromptInput compact onSubmit={handleSubmit}>
-      <PromptInputBody>
-        <PromptInputTextarea
-          className="min-h-0"
-          placeholder="Send a message…"
-        />
-      </PromptInputBody>
-      <PromptInputFooter>
-        <PromptInputTools />
-        <PromptInputSubmit />
-      </PromptInputFooter>
-    </PromptInput>
+    <>
+      {showTyping ? <TypingIndicator /> : null}
+      <PromptInput compact onSubmit={handleSubmit}>
+        <PromptInputBody>
+          <PromptInputTextarea
+            className="min-h-0"
+            placeholder="Send a message…"
+          />
+        </PromptInputBody>
+        <PromptInputFooter>
+          <PromptInputTools />
+          <PromptInputSubmit />
+        </PromptInputFooter>
+      </PromptInput>
+    </>
   );
 }

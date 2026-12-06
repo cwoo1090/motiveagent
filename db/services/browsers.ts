@@ -1,4 +1,4 @@
-import { and, desc, eq, sql } from "drizzle-orm";
+import { and, desc, eq, inArray, sql } from "drizzle-orm";
 import type { AccessScope } from "@shared/identity/access-scope";
 import { browserSessions, db } from "@db";
 
@@ -19,6 +19,24 @@ export async function createBrowserSession(
     workerSessionId: record.workerSessionId,
     workspaceId: scope.workspaceId,
   });
+}
+
+// A manual request can locate a unique live browser in this conversation.
+// Automatic recovery must stay with the failed worker task.
+export async function listHandoffBrowsers(
+  scope: AccessScope,
+  workerIds: string[]
+) {
+  return db
+    .select({ sessionId: browserSessions.sessionId })
+    .from(browserSessions)
+    .where(
+      and(
+        eq(browserSessions.workspaceId, scope.workspaceId),
+        eq(browserSessions.createdByUserId, scope.userId),
+        inArray(browserSessions.workerSessionId, workerIds)
+      )
+    );
 }
 
 export async function listWorkerBrowserSessions(

@@ -1,6 +1,4 @@
-import { people } from "@googleapis/people";
 import type { ToolContext } from "eve/tools";
-import { withGoogleAuth } from "./client";
 
 export async function searchGoogleContacts(
   ctx: ToolContext,
@@ -8,6 +6,10 @@ export async function searchGoogleContacts(
   pageSize: number
 ) {
   const readMask = "names,emailAddresses,phoneNumbers,organizations";
+  const [{ people }, { withGoogleAuth }] = await Promise.all([
+    import("@googleapis/people"),
+    import("./client"),
+  ]);
   return withGoogleAuth(ctx, async (auth) => {
     const client = people({ auth, version: "v1" });
     const options = { signal: ctx.abortSignal };

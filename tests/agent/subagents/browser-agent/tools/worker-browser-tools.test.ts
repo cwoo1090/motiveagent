@@ -5,6 +5,10 @@ import { kernel } from "@agent/subagents/browser-agent/lib/kernel";
 import { toolContextFor } from "@tests/helpers/tool-context";
 import computerAction from "@agent/subagents/browser-agent/tools/computer_action";
 
+vi.mock(import("@agent/subagents/browser-agent/lib/dialog/repetition"), () => ({
+  checkBrowserDialog: async () => undefined,
+}));
+
 const mocks = {
   batch: vi.spyOn(kernel.browsers.computer, "batch"),
   readClipboard: vi.spyOn(kernel.browsers.computer, "readClipboard"),

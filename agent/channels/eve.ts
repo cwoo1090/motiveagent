@@ -1,3 +1,5 @@
+import { settleWebChatTurnWithoutAnswer } from "@db/services/webchat-delivered";
+import { scopeFromPrincipal } from "@agent/lib/principal-scope";
 import { eveChannel } from "eve/channels/eve";
 import {
   ForbiddenError,
@@ -6,12 +8,20 @@ import {
   UnauthenticatedError,
 } from "eve/channels/auth";
 import { z } from "zod";
+import { webChatTaskContext } from "@agent/lib/chat-task-context";
 import { isSessionOwned } from "@db/services/sessions";
+import { env, localAgentEvalEnabled } from "@shared/environment";
 import {
   accessScopeForUser,
   type AccessScope,
 } from "@shared/identity/access-scope";
 import { getAuthSession } from "@db/services/auth/session";
+import { getInstallationSecrets } from "@db/services/installation-secrets";
+import { isInvitedTelegramUser } from "@db/services/telegram-invitations";
+import {
+  isTelegramGoogleCallback,
+  telegramGoogleCallbackUser,
+} from "@shared/google-workspace/telegram-callback";
 import { sendMessageToolResultSchema } from "@shared/chat/message-delivery";
 import { settledToolResult } from "@agent/lib/settled-tool-result";
 import {
@@ -50,6 +60,10 @@ const authenticate: Parameters<typeof routeAuth>[1] = [
 
     return {
       ...local,
+      allowAgentInfo:
+        localAgentEvalEnabled &&
+        request.method === "GET" &&
+        new URL(request.url).pathname === "/eve/v1/info",
       attributes: {
         ...local.attributes,
         conversationChannel: "eve",
@@ -70,6 +84,7 @@ const authenticate: Parameters<typeof routeAuth>[1] = [
 
 const channel = eveChannel({
   auth: authenticate,
+  onMessage: webChatTaskContext,
   events: {
     async "call.settled"(event, ctx) {
       const message = sendMessageToolResultSchema.safeParse(
@@ -80,6 +95,20 @@ const channel = eveChannel({
       }
     },
     async "turn.settled"(event, ctx) {
+      if (
+        (env.MOTIVE_DART_RESEARCH === "1" ||
+          env.MOTIVE_PROACTIVE_REVIEW === "1") &&
+        (event.data.outcome === "cancelled" || event.data.outcome === "failed")
+      ) {
+        const caller = ctx.session.auth.current ?? ctx.session.auth.initiator;
+        if (caller?.principalType === "user" && caller.attributes.workspaceId)
+          await settleWebChatTurnWithoutAnswer(
+            scopeFromPrincipal(caller),
+            ctx.session.id,
+            event.data.turnId
+          );
+      }
+
       switch (event.data.outcome) {
         case "completed":
           if (scheduledReportFromSession(ctx)) {
@@ -131,6 +160,23 @@ export default {
     return {
       ...route,
       async handler(request, context) {
+        const url = new URL(request.url);
+        if (request.method === "GET" && isTelegramGoogleCallback(url)) {
+          const { betterAuthSecret } = await getInstallationSecrets();
+          const userId = telegramGoogleCallbackUser(url, betterAuthSecret);
+          const sessionId = sessionIdFromPath(url.pathname);
+          if (
+            !userId ||
+            !sessionId ||
+            !(await isSessionOwned(accessScopeForUser(userId), sessionId)) ||
+            !(await isInvitedTelegramUser(userId.slice("telegram:".length)))
+          ) {
+            return new Response("Invalid authorization callback.", {
+              status: 403,
+            });
+          }
+          return route.handler(request, context);
+        }
         const principal = await routeAuth(request, authenticate);
         if (principal instanceof Response) return principal;
         return route.handler(request, context);

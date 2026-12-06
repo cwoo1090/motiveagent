@@ -1,3 +1,4 @@
+import { isMotiveChatChannel } from "@shared/chat/channel";
 import type { SessionContext } from "eve/context";
 import {
   defineMemory,
@@ -73,6 +74,7 @@ export default defineMemory({
       const scope = scopeFromPrincipal(current);
       return {
         update: defineTool({
+          deferred: isMotiveChatChannel(context.channel.kind),
           description:
             "Update model-readable Personal Info after the user explicitly states or corrects reusable form information. This tool cannot read Personal Info; recalled values are already present in context. Pass null to remove a field. Never store credentials, payment details, tokens, or one-time codes.",
           inputSchema: userProfilePatchSchema,

@@ -12,7 +12,12 @@ describe("multi-user request identity", () => {
     expect(first.workspaceId).not.toContain("better-auth:123");
   });
 
-  it("defaults phone numbers to the +1 country code", () => {
+  it("keeps Korean mobile sign-ins on the same account with either phone format", () => {
+    expect(normalizeAuthPhoneNumber("010-1234-5678")).toBe("+821012345678");
+    expect(normalizeAuthPhoneNumber("+82 10 1234 5678")).toBe("+821012345678");
+  });
+
+  it("defaults other unqualified phone numbers to the +1 country code", () => {
     expect(normalizeAuthPhoneNumber("(202) 555-0123")).toBe("+12025550123");
     expect(normalizeAuthPhoneNumber("1 202 555 0123")).toBe("+12025550123");
     expect(normalizeAuthPhoneNumber("+44 7911 123456")).toBe("+447911123456");

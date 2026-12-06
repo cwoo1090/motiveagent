@@ -33,8 +33,10 @@ await runAgentEvals();
 
 async function runAgentEvals() {
   try {
-    requireModelCredentials();
-    const evalArguments = validateEvalArguments(process.argv.slice(2));
+    const { evalArguments, useHydrogen, chart } = validateEvalArguments(
+      process.argv.slice(2)
+    );
+    requireModelCredentials(useHydrogen);
     composeAttempted = true;
     const databaseStarted = await requireSuccess(
       "docker",
@@ -62,19 +64,44 @@ async function runAgentEvals() {
 
     const migrated = await requireSuccess("pnpm", ["db:migrate"], environment);
     if (!migrated) return;
+    const evalEnvironment = {
+      ...environment,
+      ...(chart && {
+        NODE_OPTIONS: [
+          inheritedEnvironment.NODE_OPTIONS,
+          `--import=${new URL("../evals/chart/market-fixture.mjs", import.meta.url).href}`,
+        ]
+          .filter(Boolean)
+          .join(" "),
+        MARKET_QUOTE_GATEWAY_URL: "https://chart-eval.invalid",
+        MARKET_QUOTE_GATEWAY_TOKEN: "chart-eval",
+        MARKET_QUOTE_CLIENT_ID: "chart-eval",
+        MARKET_QUOTE_CLIENT_SECRET: "chart-eval",
+      }),
+      OPENINSTINCT_AGENT_EVAL: "1",
+      OPENINSTINCT_EVAL_JUDGE: useHydrogen ? "openrouter" : "gateway",
+    };
+    if (useHydrogen) {
+      const seeded = await requireSuccess(
+        "pnpm",
+        ["exec", "tsx", "scripts/seed-agent-eval-model.ts", port],
+        evalEnvironment
+      );
+      if (!seeded) return;
+    }
     const exitCode = await run(
       "pnpm",
       [
         "exec",
         "eve",
         "eval",
-        "agent",
+        chart ? "chart" : "agent",
         "--strict",
         "--max-concurrency",
         "1",
         ...evalArguments,
       ],
-      environment
+      evalEnvironment
     );
     if (!interrupted) process.exitCode = exitCode ?? 1;
   } finally {
@@ -108,10 +135,20 @@ function validateEvalArguments(args: string[]) {
     "--timeout",
   ]);
   const validated: string[] = [];
+  let useHydrogen = false;
+  let chart = false;
 
   for (let index = 0; index < args.length; index += 1) {
     const argument = args[index];
     if (!argument) continue;
+    if (argument === "--chart") {
+      chart = true;
+      continue;
+    }
+    if (argument === "--hydrogen") {
+      useHydrogen = true;
+      continue;
+    }
     if (booleanOptions.has(argument)) {
       validated.push(argument);
       continue;
@@ -140,7 +177,7 @@ function validateEvalArguments(args: string[]) {
     index += 1;
   }
 
-  return validated;
+  return { evalArguments: validated, useHydrogen, chart };
 }
 
 function unsupportedEvalArgument(argument: string) {
@@ -149,7 +186,11 @@ function unsupportedEvalArgument(argument: string) {
   );
 }
 
-function requireModelCredentials() {
+function requireModelCredentials(useHydrogen: boolean) {
+  if (useHydrogen) {
+    if (inheritedEnvironment.OPENROUTER_API_KEY?.trim()) return;
+    throw new Error("Hydrogen agent evals require OPENROUTER_API_KEY.");
+  }
   if (
     inheritedEnvironment.AI_GATEWAY_API_KEY?.trim() ||
     inheritedEnvironment.VERCEL_OIDC_TOKEN?.trim()

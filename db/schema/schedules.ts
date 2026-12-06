@@ -1,6 +1,8 @@
 import { relations, sql } from "drizzle-orm";
 import type { Interaction } from "eve/events";
 import {
+  bigint,
+  boolean,
   check,
   foreignKey,
   index,
@@ -22,10 +24,12 @@ export const scheduledAgentJobs = pgTable(
     createdByUserId: text("created_by_user_id").notNull(),
     prompt: text("prompt").notNull(),
     conversationChannel: text("conversation_channel", {
-      enum: ["eve", "linq"],
+      enum: ["eve", "linq", "telegram"],
     }).notNull(),
     conversationId: text("conversation_id").notNull(),
     replyAnchorMessageId: text("reply_anchor_message_id"),
+    telegramOriginSessionId: text("telegram_origin_session_id"),
+    telegramTopicId: bigint("telegram_topic_id", { mode: "number" }),
     timing: jsonb("timing").notNull(),
     missedRunPolicy: text("missed_run_policy", {
       enum: ["skip", "run_latest", "catch_up"],
@@ -75,11 +79,15 @@ export const scheduledAgentJobs = pgTable(
     }).onDelete("cascade"),
     check(
       "scheduled_agent_jobs_conversation_channel_check",
-      sql`${table.conversationChannel} IN ('eve', 'linq')`
+      sql`${table.conversationChannel} IN ('eve', 'linq', 'telegram')`
     ),
     check(
       "scheduled_agent_jobs_conversation_id_check",
-      sql`${table.conversationId} <> ''`
+      sql`${table.conversationId} <> '' AND (${table.conversationChannel} <> 'telegram' OR (${table.conversationId} ~ '^[1-9][0-9]{0,15}$' AND ${table.createdByUserId} = 'telegram:' || ${table.conversationId}))`
+    ),
+    check(
+      "scheduled_jobs_telegram_topic_check",
+      sql`${table.telegramTopicId} is null or (${table.conversationChannel} = 'telegram' and ${table.telegramTopicId} > 0)`
     ),
     check(
       "scheduled_agent_jobs_missed_run_policy_check",
@@ -146,6 +154,12 @@ export const scheduledAgentRuns = pgTable(
       .notNull()
       .default("not_ready"),
     reportSequence: integer("report_sequence").notNull().default(0),
+    telegramReportPartsSent: integer("telegram_report_parts_sent")
+      .notNull()
+      .default(0),
+    telegramReportPartInFlight: boolean("telegram_report_part_in_flight")
+      .notNull()
+      .default(false),
     attempts: integer("attempts").notNull().default(0),
     retryAt: timestamp("retry_at", {
       mode: "date",
@@ -191,6 +205,10 @@ export const scheduledAgentRuns = pgTable(
       .notNull(),
   },
   (table) => [
+    check(
+      "scheduled_runs_telegram_parts_check",
+      sql`${table.telegramReportPartsSent} >= 0`
+    ),
     check(
       "scheduled_agent_runs_status_check",
       sql`${table.status} IN ('queued', 'running', 'waiting_for_input', 'completed', 'dead_letter')`

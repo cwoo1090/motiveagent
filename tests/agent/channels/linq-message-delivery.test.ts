@@ -7,7 +7,6 @@ import {
 import type { LinqAPIV3 } from "@linqapp/sdk";
 import type { AdapterPostableMessage } from "chat";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import type * as Blob from "@vercel/blob";
 import type * as EnvModule from "@shared/environment";
 import { sendMessageOutputSchema } from "@shared/chat/message-delivery";
 import { viewOf } from "@tests/helpers/session-view";
@@ -122,10 +121,7 @@ vi.mock("@db/services/browser-images", () => ({
     linqChannelCapture.images.set(id, image);
     return {
       byteSize: image.bytes.byteLength,
-      contentHash:
-        image.bytes[0] === 1
-          ? "039058c6f2c0cb492c533b0a4d14ef77cc0f78abccced5287d84a1a2011cfb81"
-          : "787c798e39a5bc1910355bae6d0cd87a36b2e10fd0202a83e3bb6b005da83472",
+      contentHash: "test-hash",
       filename: image.filename,
       id,
       mediaType: image.mediaType,
@@ -133,21 +129,11 @@ vi.mock("@db/services/browser-images", () => ({
     };
   },
 }));
-vi.mock("@vercel/blob", async (importOriginal) => {
-  const blob = await importOriginal<typeof Blob>();
-  return {
-    ...blob,
-    async get(pathname: string) {
-      const image = linqChannelCapture.images.get(pathname);
-      if (!image) return null;
-      return {
-        blob: { contentType: image.mediaType, size: image.bytes.byteLength },
-        statusCode: 200,
-        stream: new Response(Buffer.from(image.bytes)).body,
-      };
-    },
-  };
-});
+vi.mock("@shared/browser/temporary-image", () => ({
+  async readTemporaryBrowserImage(image: Pick<BrowserImage, "id">) {
+    return linqChannelCapture.images.get(image.id)?.bytes;
+  },
+}));
 const configuredCallSettled =
   linqChannelCapture.config?.events?.["call.settled"];
 if (!configuredCallSettled) {

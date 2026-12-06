@@ -16,6 +16,9 @@ export default async function AllChatsPage() {
   const scope = await requireRequestScope();
   const chats = await listChats(scope);
   const totalUsage = combineChatUsage(chats.map((chat) => chat.usage));
+  if (chats.some((chat) => chat.usage.costUsd === null)) {
+    totalUsage.costUsd = null;
+  }
   const imessageSessionId = chats.find(
     (chat) => chat.channel === "channel:linq"
   )?.sessionId;

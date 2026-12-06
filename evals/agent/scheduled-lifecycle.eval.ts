@@ -100,8 +100,8 @@ export default defineEval({
         report.notCalledTool("send_message");
       } else {
         report.calledTool("send_message", {
-          input: (input) => {
-            const parsed = sendMessageOutputSchema.safeParse(input);
+          output: (output) => {
+            const parsed = sendMessageOutputSchema.safeParse(output);
             return (
               parsed.success &&
               parsed.data.kind === "message" &&

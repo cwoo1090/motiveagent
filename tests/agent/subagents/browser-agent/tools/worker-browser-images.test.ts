@@ -1,4 +1,5 @@
 /* oxlint-disable vitest/require-mock-type-parameters -- The test fixtures implement only the external API surface exercised by the tool. */
+import { createHash } from "node:crypto";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { toolContextFor } from "@tests/helpers/tool-context";
 
@@ -15,7 +16,6 @@ const image = {
 
 const mocks = vi.hoisted(() => ({
   captureScreenshot: vi.fn(),
-  del: vi.fn(),
   deleteFile: vi.fn(),
   fetch: vi.fn(),
   mask: vi.fn(),
@@ -24,7 +24,7 @@ const mocks = vi.hoisted(() => ({
   readFile: vi.fn(),
   reserve: vi.fn(),
   retrieve: vi.fn(),
-  put: vi.fn(),
+  writeFile: vi.fn(),
   requireOwnedBrowserSession: vi.fn(),
   requireWorkerScope: vi.fn(),
 }));
@@ -42,28 +42,31 @@ vi.mock("@db/services/browser-images", () => ({
   finalizeBrowserImageArtifact: mocks.persist,
   reserveBrowserImageArtifact: mocks.reserve,
 }));
-vi.mock("@vercel/blob", () => ({
-  del: mocks.del,
-  put: mocks.put,
-}));
 vi.mock("@agent/subagents/browser-agent/lib/kernel", () => ({
   kernel: {
     browsers: {
       computer: { captureScreenshot: mocks.captureScreenshot },
       fetch: mocks.fetch,
-      fs: { deleteFile: mocks.deleteFile, readFile: mocks.readFile },
+      fs: {
+        writeFile: mocks.writeFile,
+        deleteFile: mocks.deleteFile,
+        readFile: mocks.readFile,
+      },
       playwright: { execute: mocks.playwrightExecute },
       retrieve: mocks.retrieve,
     },
   },
 }));
 
+import {
+  captureHandoffPreview,
+  readHandoffPreview,
+} from "@agent/subagents/browser-agent/lib/image/preview";
 import captureBrowserImage from "@agent/subagents/browser-agent/tools/capture_browser_image";
 
 const scope = { userId: "user-1", workspaceId: "workspace-1" };
 const reservation = {
   id: artifactId,
-  storagePathname: `browser-images/workspace/${artifactId}`,
 };
 
 beforeEach(() => {
@@ -75,9 +78,11 @@ beforeEach(() => {
     workerSessionId: "worker-session-1",
   });
   mocks.reserve.mockResolvedValue({ reservation, status: "pending" });
-  mocks.persist.mockResolvedValue({ image, storagePathname: "stored/image" });
-  mocks.del.mockResolvedValue(undefined);
-  mocks.put.mockResolvedValue({ pathname: "stored/image" });
+  mocks.persist.mockImplementation(
+    (_scope, _reservation, input: { storagePathname: string }) =>
+      Promise.resolve({ image, storagePathname: input.storagePathname })
+  );
+  mocks.writeFile.mockResolvedValue(undefined);
   mocks.mask.mockImplementation(
     async (
       _sessionId: string,
@@ -106,6 +111,37 @@ beforeEach(() => {
 });
 
 describe("capture_browser_image", () => {
+  it("captures an unmasked handoff viewport in its owned browser", async () => {
+    const id = await captureHandoffPreview(
+      "browser-1",
+      new AbortController().signal
+    );
+    const preview = await readHandoffPreview(scope, "browser-1", id);
+    expect(preview.bytes).toEqual(png);
+    expect(mocks.requireOwnedBrowserSession).toHaveBeenCalledWith(
+      scope,
+      "browser-1"
+    );
+    expect(mocks.readFile.mock.calls[0]?.[1]).toEqual({
+      path: `/tmp/openinstinct-handoff-${id}.png`,
+    });
+    const code = JSON.stringify(mocks.playwrightExecute.mock.calls);
+    expect(code).toContain(id);
+    expect(code).toContain("data-vault-secret");
+    expect(code).not.toContain("mask");
+    expect(mocks.writeFile).not.toHaveBeenCalled();
+    expect(mocks.reserve).not.toHaveBeenCalled();
+  });
+
+  it("skips the preview if a vault-filled field is visible", async () => {
+    mocks.playwrightExecute.mockResolvedValueOnce({
+      success: true,
+      result: false,
+    });
+    await expect(
+      captureHandoffPreview("browser-1", new AbortController().signal)
+    ).rejects.toThrow("not captured");
+  });
   it("captures a masked viewport and returns only the artifact descriptor", async () => {
     const toolContext = context();
     const result = await captureBrowserImage.execute(
@@ -122,6 +158,15 @@ describe("capture_browser_image", () => {
     expect(mocks.requireOwnedBrowserSession).toHaveBeenCalledWith(
       scope,
       "browser-1"
+    );
+    expect(mocks.writeFile).toHaveBeenCalledWith(
+      "browser-1",
+      png,
+      {
+        path: `/tmp/openinstinct-artifact-${artifactId}-${createHash("sha256").update(png).digest("hex")}`,
+        mode: "0600",
+      },
+      { signal: toolContext.abortSignal }
     );
     expect(mocks.mask).toHaveBeenCalledOnce();
     expect(mocks.captureScreenshot).toHaveBeenCalledWith(

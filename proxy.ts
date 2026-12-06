@@ -1,8 +1,30 @@
 import { NextResponse, type NextRequest } from "next/server";
+import { isTelegramGoogleCallback } from "@shared/google-workspace/telegram-callback";
 import { getAuthSession } from "@db/services/auth/session";
 
 export async function proxy(request: NextRequest) {
   const pathname = request.nextUrl.pathname;
+  if (
+    ((request.method === "HEAD" || request.method === "GET") &&
+      (pathname === "/telegram/vault" ||
+        pathname === "/telegram/schedule" ||
+        pathname === "/telegram/browser")) ||
+    ((request.method === "GET" || request.method === "PATCH") &&
+      pathname === "/telegram/schedule/items") ||
+    (request.method === "POST" &&
+      (pathname === "/telegram/browser/session" ||
+        pathname === "/telegram/vault/submit/vault.create" ||
+        pathname === "/telegram/vault/submit/vault.import")) ||
+    (request.method === "GET" && isTelegramGoogleCallback(request.nextUrl)) ||
+    pathname === "/eve/v1/telegram" ||
+    pathname.startsWith("/telegram/chart/") ||
+    pathname.startsWith("/chart-assets/")
+  ) {
+    return NextResponse.next();
+  }
+  if (pathname.startsWith("/telegram/")) {
+    return new NextResponse(null, { status: 404 });
+  }
   if (
     pathname === "/sign-in" ||
     // The contact route verifies its signed URL; Linq downloads without cookies.

@@ -1,5 +1,8 @@
 export default {
-  ignorePatterns: ["tools/oxlint/anti-slop/**"],
+  ignorePatterns: [
+    "tools/oxlint/anti-slop/**",
+    "shared/market-instruments/instruments.json",
+  ],
   printWidth: 80,
   semi: true,
   singleQuote: false,

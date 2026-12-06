@@ -10,6 +10,9 @@ export function normalizeAuthPhoneNumber(value: string) {
   if (!PHONE_NUMBER_INPUT.test(trimmedValue)) return undefined;
 
   const digits = trimmedValue.replace(/\D/g, "");
+  if (!trimmedValue.startsWith("+") && /^010\d{8}$/.test(digits)) {
+    return `+82${digits.slice(1)}`;
+  }
   const normalizedValue = trimmedValue.startsWith("+")
     ? `+${digits}`
     : digits.length === 11 && digits.startsWith("1")

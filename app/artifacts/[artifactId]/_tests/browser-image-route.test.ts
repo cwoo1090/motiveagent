@@ -1,11 +1,12 @@
-/* oxlint-disable vitest/require-mock-type-parameters -- The auth and Blob mocks implement only the route boundaries exercised here. */
+import { createHash } from "node:crypto";
+/* oxlint-disable vitest/require-mock-type-parameters -- The auth and browser file mocks implement only the route boundaries exercised here. */
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const artifactId = "0d01e667-d128-4bb7-a248-1ae21db72f4f";
 const png = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 const mocks = vi.hoisted(() => ({
+  readFile: vi.fn(),
   getAuthSession: vi.fn(),
-  getBlob: vi.fn(),
   readArtifact: vi.fn(),
 }));
 
@@ -15,29 +16,51 @@ vi.mock("@db/services/auth/session", () => ({
 vi.mock("@db/services/browser-images", () => ({
   readReadyBrowserImageArtifact: mocks.readArtifact,
 }));
-vi.mock("@vercel/blob", () => ({
-  get: mocks.getBlob,
+vi.mock("@shared/browser/kernel", () => ({
+  kernel: { browsers: { fs: { readFile: mocks.readFile } } },
 }));
-
 import { GET } from "@app/artifacts/[artifactId]/route";
 
+const contentHash = createHash("sha256").update(png).digest("hex");
+const storagePathname = `/tmp/openinstinct-artifact-${artifactId}-${contentHash}`;
+const manifest = {
+  byteSize: png.byteLength,
+  id: artifactId,
+  browserSessionId: "owned-browser",
+  filename: "Product image.png",
+  mediaType: "image/png",
+  storagePathname,
+  contentHash,
+};
 beforeEach(() => {
   vi.clearAllMocks();
   mocks.getAuthSession.mockResolvedValue({ user: { id: "user-1" } });
-  mocks.readArtifact.mockResolvedValue({
-    byteSize: png.byteLength,
-    filename: "Product image.png",
-    mediaType: "image/png",
-    storagePathname: "artifacts/product",
-  });
-  mocks.getBlob.mockResolvedValue({
-    blob: { contentType: "image/png", etag: '"etag"', size: png.byteLength },
-    statusCode: 200,
-    stream: new Response(png).body,
-  });
+  mocks.readArtifact.mockResolvedValue(manifest);
+  mocks.readFile.mockResolvedValue(new Response(png));
 });
 
 describe("browser image route", () => {
+  it.each(["ready", "expired", "changed"] as const)(
+    "reads a %s temporary image from the browser",
+    async (state) => {
+      if (state === "expired")
+        mocks.readFile.mockRejectedValue({ status: 404 });
+      else
+        mocks.readFile.mockResolvedValue(
+          new Response(state === "ready" ? png : new Uint8Array(png.length))
+        );
+      const response = await GET(request(), context());
+      expect(response.status).toBe(state === "ready" ? 200 : 404);
+      expect(new Uint8Array(await response.arrayBuffer())).toEqual(
+        state === "ready" ? png : new TextEncoder().encode("Not found")
+      );
+      expect(mocks.readFile).toHaveBeenCalledWith(
+        "owned-browser",
+        { path: storagePathname },
+        expect.anything()
+      );
+    }
+  );
   it("streams an authenticated artifact with private security headers", async () => {
     const response = await GET(request(), context());
 
@@ -54,23 +77,21 @@ describe("browser image route", () => {
     expect(new Uint8Array(await response.arrayBuffer())).toEqual(png);
   });
 
-  it("passes conditional ETags through to private Blob", async () => {
-    mocks.getBlob.mockResolvedValue({
-      blob: { contentType: "image/png", etag: '"etag"', size: png.byteLength },
-      statusCode: 304,
-      stream: null,
-    });
-
-    const response = await GET(
-      request({ "if-none-match": '"etag"' }),
-      context()
-    );
-
+  it("honors the ETag of an available temporary file", async () => {
+    const etag = `"${contentHash}"`;
+    const response = await GET(request({ "if-none-match": etag }), context());
     expect(response.status).toBe(304);
-    expect(mocks.getBlob).toHaveBeenCalledWith(
-      "artifacts/product",
-      expect.objectContaining({ ifNoneMatch: '"etag"' })
-    );
+    expect(response.headers.get("etag")).toBe(etag);
+  });
+
+  it("treats an old storage reference as unavailable without opening a file", async () => {
+    mocks.readArtifact.mockResolvedValue({
+      ...manifest,
+      storagePathname: "browser-images/old-key",
+    });
+    const response = await GET(request(), context());
+    expect(response.status).toBe(404);
+    expect(mocks.readFile).not.toHaveBeenCalled();
   });
 
   it.each([
@@ -85,7 +106,7 @@ describe("browser image route", () => {
 
       expect(response.status).toBe(404);
       expect(await response.text()).toBe("Not found");
-      expect(mocks.getBlob).not.toHaveBeenCalled();
+      expect(mocks.readFile).not.toHaveBeenCalled();
     }
   );
 

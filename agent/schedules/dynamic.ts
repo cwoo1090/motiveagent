@@ -1,4 +1,7 @@
+import { recoverTelegramComparisonPhotos } from "@agent/lib/telegram/comparison-photo";
+import { recoverTelegramTasks } from "@agent/lib/recover-telegram-tasks";
 import { defineSchedule, type ScheduleToFn } from "eve/schedules";
+import { isInvitedTelegramUser } from "@db/services/telegram-invitations";
 import scheduledRunChannel from "@agent/channels/scheduled-run";
 import { dispatchScheduledReport } from "@agent/lib/schedules/report";
 import { postScheduledReport } from "@agent/lib/schedules/request";
@@ -16,6 +19,8 @@ export default defineSchedule({
   cron: "* * * * *",
   run({ to, waitUntil }) {
     waitUntil(dispatchDueWork(to));
+    waitUntil(recoverTelegramTasks(to));
+    waitUntil(recoverTelegramComparisonPhotos());
   },
 });
 
@@ -57,6 +62,12 @@ async function executeScheduledRun(
     scheduledFor: claim.run.scheduledFor.toISOString(),
   });
   try {
+    if (
+      claim.job.conversationChannel === "telegram" &&
+      !(await isInvitedTelegramUser(claim.job.conversationId))
+    ) {
+      throw new Error("This Telegram invitation is no longer active.");
+    }
     const session = await to(scheduledRunChannel, {
       restart: claim.run.workerSessionId !== null,
       runId: claim.run.id,
@@ -100,7 +111,7 @@ function dispatchRecoverableReport(
   to: ScheduleToFn,
   report: Awaited<ReturnType<typeof listRecoverableScheduledReports>>[number]
 ) {
-  return report.conversationChannel === "linq"
+  return report.conversationChannel !== "eve"
     ? dispatchScheduledReport({ to }, report.runId)
     : postScheduledReport(report.runId);
 }
@@ -111,6 +122,17 @@ function scheduledRunPrompt(
   return [
     "Complete this user-owned scheduled task in an isolated background session.",
     `Scheduled for: ${claim.run.scheduledFor.toISOString()}`,
+    ...(claim.job.conversationChannel === "telegram"
+      ? [
+          "This result will be sent directly to the requesting private Telegram chat.",
+          ...(claim.job.timing.kind === "calendar"
+            ? [
+                `The user's scheduled time zone is ${claim.job.timing.timezone}.`,
+              ]
+            : []),
+          `Current time (UTC): ${new Date().toISOString()}.`,
+        ]
+      : ["Your result goes to the reporting turn as an internal handoff."]),
     `Task: ${claim.job.prompt}`,
   ].join("\n\n");
 }
@@ -125,6 +147,12 @@ function scheduledWorkerAuth(
       conversationChannel: claim.job.conversationChannel,
       conversationId: claim.job.conversationId,
       scheduleId: claim.job.id,
+      ...(claim.job.telegramOriginSessionId && {
+        telegramOriginSessionId: claim.job.telegramOriginSessionId,
+      }),
+      ...(claim.job.telegramTopicId && {
+        telegramTopicId: String(claim.job.telegramTopicId),
+      }),
       scheduledRunLeaseToken: leaseToken,
       scheduledRunId: claim.run.id,
       workspaceId: claim.job.workspaceId,

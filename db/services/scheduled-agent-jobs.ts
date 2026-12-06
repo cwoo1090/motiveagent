@@ -1,5 +1,16 @@
 import { randomUUID } from "node:crypto";
-import { and, asc, desc, eq, inArray, isNull, lte, or, sql } from "drizzle-orm";
+import {
+  and,
+  asc,
+  desc,
+  eq,
+  inArray,
+  isNull,
+  lte,
+  ne,
+  or,
+  sql,
+} from "drizzle-orm";
 import type { Interaction } from "eve/events";
 import { z } from "zod";
 import type { AccessScope } from "@shared/identity/access-scope";
@@ -42,18 +53,40 @@ const exhaustedRunOutcome = {
 } satisfies ScheduledRunOutcome;
 
 export interface CreateScheduledAgentJob {
-  readonly conversationChannel: "eve" | "linq";
+  readonly conversationChannel: typeof scheduledAgentJobs.$inferSelect.conversationChannel;
   readonly conversationId: string;
   readonly missedRunPolicy: "catch_up" | "run_latest";
   readonly prompt: string;
   readonly replyAnchorMessageId?: string;
+  readonly telegramOriginSessionId?: string;
+  readonly telegramTopicId?: number;
   readonly timing: ScheduleTiming;
+}
+
+type ScheduleConversation = Pick<
+  CreateScheduledAgentJob,
+  | "conversationChannel"
+  | "conversationId"
+  | "telegramOriginSessionId"
+  | "telegramTopicId"
+>;
+
+function originalTelegramConversation(conversation: ScheduleConversation) {
+  if (conversation.conversationChannel !== "telegram") return undefined;
+  // Recurring jobs belong to their Telegram topic across Eve sessions.
+  return conversation.telegramTopicId
+    ? eq(scheduledAgentJobs.telegramTopicId, conversation.telegramTopicId)
+    : isNull(scheduledAgentJobs.telegramTopicId);
 }
 
 export interface UpdateScheduledAgentJob {
   readonly prompt?: string;
   readonly status?: "active" | "deleted" | "paused";
   readonly timing?: ScheduleTiming;
+  readonly ifUnchanged?: {
+    readonly revision: number;
+    readonly status: "active" | "paused";
+  };
 }
 
 function parseJob<T extends typeof scheduledAgentJobs.$inferSelect>(job: T) {
@@ -84,6 +117,8 @@ export async function createScheduledAgentJob(
       createdByUserId: scope.userId,
       conversationChannel: input.conversationChannel,
       conversationId: input.conversationId,
+      telegramOriginSessionId: input.telegramOriginSessionId,
+      telegramTopicId: input.telegramTopicId,
       missedRunPolicy: input.missedRunPolicy,
       nextRunAt,
       prompt: input.prompt,
@@ -100,10 +135,7 @@ export async function createScheduledAgentJob(
 
 export async function listScheduledAgentJobs(
   scope: AccessScope,
-  conversation: Pick<
-    CreateScheduledAgentJob,
-    "conversationChannel" | "conversationId"
-  >
+  conversation: ScheduleConversation
 ) {
   const jobs = await db.query.scheduledAgentJobs.findMany({
     orderBy: asc(scheduledAgentJobs.nextRunAt),
@@ -115,6 +147,7 @@ export async function listScheduledAgentJobs(
         conversation.conversationChannel
       ),
       eq(scheduledAgentJobs.conversationId, conversation.conversationId),
+      originalTelegramConversation(conversation),
       sql`${scheduledAgentJobs.status} <> 'deleted'`
     ),
     with: {
@@ -135,54 +168,93 @@ export async function listScheduledAgentJobs(
 
 export async function updateScheduledAgentJob(
   scope: AccessScope,
-  conversation: Pick<
-    CreateScheduledAgentJob,
-    "conversationChannel" | "conversationId"
-  >,
+  conversation: ScheduleConversation,
   id: string,
-  patch: UpdateScheduledAgentJob,
+  { ifUnchanged, ...patch }: UpdateScheduledAgentJob,
   now = new Date()
 ) {
-  const current = await db.query.scheduledAgentJobs.findFirst({
-    where: and(
-      eq(scheduledAgentJobs.id, id),
-      eq(scheduledAgentJobs.workspaceId, scope.workspaceId),
-      eq(scheduledAgentJobs.createdByUserId, scope.userId),
-      eq(
-        scheduledAgentJobs.conversationChannel,
-        conversation.conversationChannel
-      ),
-      eq(scheduledAgentJobs.conversationId, conversation.conversationId),
-      sql`${scheduledAgentJobs.status} <> 'deleted'`
-    ),
+  return db.transaction(async (tx) => {
+    const [current] = await tx
+      .select()
+      .from(scheduledAgentJobs)
+      .where(
+        and(
+          eq(scheduledAgentJobs.id, id),
+          eq(scheduledAgentJobs.workspaceId, scope.workspaceId),
+          eq(scheduledAgentJobs.createdByUserId, scope.userId),
+          eq(
+            scheduledAgentJobs.conversationChannel,
+            conversation.conversationChannel
+          ),
+          eq(scheduledAgentJobs.conversationId, conversation.conversationId),
+          originalTelegramConversation(conversation),
+          sql`${scheduledAgentJobs.status} <> 'deleted'`
+        )
+      )
+      .for("update");
+    if (!current) return undefined;
+    if (
+      ifUnchanged &&
+      (current.revision !== ifUnchanged.revision ||
+        current.status !== ifUnchanged.status)
+    ) {
+      return undefined;
+    }
+    const timing = patch.timing ?? scheduleTimingSchema.parse(current.timing);
+    const status = patch.status ?? current.status;
+    const shouldRecompute =
+      patch.timing !== undefined ||
+      (patch.status === "active" && current.status !== "active");
+    const nextRunAt =
+      status !== "active"
+        ? null
+        : shouldRecompute
+          ? computeNextRun(timing, now)
+          : current.nextRunAt;
+    if (status === "active" && !nextRunAt) {
+      if (ifUnchanged) return undefined;
+      throw new Error("That schedule has no future occurrence.");
+    }
+    const [job] = await tx
+      .update(scheduledAgentJobs)
+      .set({
+        ...patch,
+        nextRunAt,
+        revision: sql`${scheduledAgentJobs.revision} + 1`,
+        timing,
+        updatedAt: now,
+      })
+      .where(eq(scheduledAgentJobs.id, current.id))
+      .returning();
+    if (job?.status === "deleted") {
+      await tx
+        .update(scheduledAgentRuns)
+        .set(cancelledBeforeDispatch(now))
+        .where(
+          and(
+            eq(scheduledAgentRuns.jobId, current.id),
+            eq(scheduledAgentRuns.status, "queued")
+          )
+        );
+    }
+    return job ? parseJob(job) : undefined;
   });
-  if (!current) return undefined;
-  const timing = patch.timing ?? scheduleTimingSchema.parse(current.timing);
-  const status = patch.status ?? current.status;
-  const shouldRecompute =
-    patch.timing !== undefined ||
-    (patch.status === "active" && current.status !== "active");
-  const nextRunAt =
-    status !== "active"
-      ? null
-      : shouldRecompute
-        ? computeNextRun(timing, now)
-        : current.nextRunAt;
-  if (status === "active" && !nextRunAt) {
-    throw new Error("That schedule has no future occurrence.");
-  }
-  const [job] = await db
-    .update(scheduledAgentJobs)
-    .set({
-      ...patch,
-      nextRunAt,
-      revision: sql`${scheduledAgentJobs.revision} + 1`,
-      timing,
-      updatedAt: now,
-    })
-    .where(eq(scheduledAgentJobs.id, current.id))
-    .returning();
-  return job ? parseJob(job) : undefined;
+}
+
+function cancelledBeforeDispatch(
+  now: Date,
+  reason = "The schedule was cancelled before dispatch."
+) {
+  return {
+    status: "completed",
+    completedAt: now,
+    outcome: { kind: "nothing_to_report", reason },
+    reportStatus: "not_needed",
+    leaseToken: null,
+    leaseExpiresAt: null,
+    retryAt: null,
+    updatedAt: now,
+  } as const;
 }
 
 export async function materializeDueScheduledAgentRuns(options: {
@@ -254,6 +326,7 @@ export async function claimReadyScheduledAgentRuns(options: {
       )
       .where(
         and(
+          ne(scheduledAgentJobs.status, "deleted"),
           or(
             eq(scheduledAgentRuns.status, "queued"),
             and(
@@ -281,6 +354,8 @@ export async function claimReadyScheduledAgentRuns(options: {
           leaseExpiresAt: null,
           leaseToken: null,
           outcome: exhaustedRunOutcome,
+          telegramReportPartsSent: 0,
+          telegramReportPartInFlight: false,
           reportSequence: sql`${scheduledAgentRuns.reportSequence} + 1`,
           reportStatus: "pending",
           retryAt: null,
@@ -389,6 +464,8 @@ export async function waitForScheduledAgentRunInput(
     .set({
       pendingInputRequests: parsedRequests,
       leaseExpiresAt: null,
+      telegramReportPartsSent: 0,
+      telegramReportPartInFlight: false,
       reportSequence: sql`${scheduledAgentRuns.reportSequence} + 1`,
       reportStatus: "pending",
       status: "waiting_for_input",
@@ -407,10 +484,7 @@ export async function waitForScheduledAgentRunInput(
 
 export async function getScheduledAgentRunInput(
   scope: AccessScope,
-  conversation: Pick<
-    CreateScheduledAgentJob,
-    "conversationChannel" | "conversationId"
-  >,
+  conversation: ScheduleConversation,
   runId: string
 ) {
   const pending = await db.query.scheduledAgentRuns.findFirst({
@@ -427,6 +501,9 @@ export async function getScheduledAgentRunInput(
     pending.job.createdByUserId !== scope.userId ||
     pending.job.conversationChannel !== conversation.conversationChannel ||
     pending.job.conversationId !== conversation.conversationId ||
+    (conversation.conversationChannel === "telegram" &&
+      (pending.job.telegramTopicId ?? undefined) !==
+        conversation.telegramTopicId) ||
     !pending.leaseToken ||
     !pending.pendingInputRequests ||
     !pending.workerSessionId
@@ -558,6 +635,8 @@ export async function completeScheduledAgentRun(
       leaseExpiresAt: null,
       leaseToken: null,
       outcome,
+      telegramReportPartsSent: 0,
+      telegramReportPartInFlight: false,
       reportSequence:
         outcome.kind === "nothing_to_report"
           ? scheduledAgentRuns.reportSequence
@@ -584,38 +663,58 @@ export async function releaseScheduledAgentRun(
   errorMessage: string,
   now = new Date()
 ) {
-  const run = await db.query.scheduledAgentRuns.findFirst({
-    where: and(
-      eq(scheduledAgentRuns.id, runId),
-      eq(scheduledAgentRuns.leaseToken, leaseToken)
-    ),
-  });
-  if (!run) return undefined;
-  const dead = run.attempts >= 3;
-  const [released] = await db
-    .update(scheduledAgentRuns)
-    .set({
-      deferredCompletionTurnId: null,
-      lastError: errorMessage.slice(0, 2_000),
-      leaseExpiresAt: null,
-      leaseToken: null,
-      outcome: dead ? exhaustedRunOutcome : run.outcome,
-      reportSequence: dead
-        ? sql`${scheduledAgentRuns.reportSequence} + 1`
-        : scheduledAgentRuns.reportSequence,
-      reportStatus: dead ? "pending" : run.reportStatus,
-      retryAt: dead ? null : new Date(now.getTime() + 5 * 60_000),
-      status: dead ? "dead_letter" : "queued",
-      updatedAt: now,
-    })
-    .where(
-      and(
-        eq(scheduledAgentRuns.id, run.id),
-        eq(scheduledAgentRuns.leaseToken, leaseToken)
+  return db.transaction(async (tx) => {
+    const [current] = await tx
+      .select({ run: scheduledAgentRuns, jobStatus: scheduledAgentJobs.status })
+      .from(scheduledAgentRuns)
+      .innerJoin(
+        scheduledAgentJobs,
+        eq(scheduledAgentJobs.id, scheduledAgentRuns.jobId)
       )
-    )
-    .returning({ status: scheduledAgentRuns.status });
-  return released?.status;
+      .where(
+        and(
+          eq(scheduledAgentRuns.id, runId),
+          eq(scheduledAgentRuns.leaseToken, leaseToken)
+        )
+      )
+      .for("update", { of: scheduledAgentJobs });
+    if (!current) return undefined;
+    const { run, jobStatus } = current;
+    const dead = run.attempts >= 3;
+    const [released] = await tx
+      .update(scheduledAgentRuns)
+      .set(
+        jobStatus === "deleted"
+          ? cancelledBeforeDispatch(
+              now,
+              "The schedule was cancelled before retry."
+            )
+          : {
+              deferredCompletionTurnId: null,
+              lastError: errorMessage.slice(0, 2_000),
+              leaseExpiresAt: null,
+              leaseToken: null,
+              outcome: dead ? exhaustedRunOutcome : run.outcome,
+              telegramReportPartsSent: 0,
+              telegramReportPartInFlight: false,
+              reportSequence: dead
+                ? sql`${scheduledAgentRuns.reportSequence} + 1`
+                : scheduledAgentRuns.reportSequence,
+              reportStatus: dead ? "pending" : run.reportStatus,
+              retryAt: dead ? null : new Date(now.getTime() + 5 * 60_000),
+              status: dead ? "dead_letter" : "queued",
+              updatedAt: now,
+            }
+      )
+      .where(
+        and(
+          eq(scheduledAgentRuns.id, run.id),
+          eq(scheduledAgentRuns.leaseToken, leaseToken)
+        )
+      )
+      .returning({ status: scheduledAgentRuns.status });
+    return released?.status;
+  });
 }
 
 export async function claimScheduledReport(runId: string, now = new Date()) {
@@ -714,6 +813,85 @@ export async function listRecoverableScheduledReports(
   });
 }
 
+// Telegram sendMessage has no idempotency key. A durable in-flight bit prevents
+// re-sending an unacknowledged part after an expired lease or interrupted process.
+export async function beginTelegramReportPart(
+  runId: string,
+  leaseToken: string,
+  index: number
+) {
+  const [row] = await db
+    .update(scheduledAgentRuns)
+    .set({
+      telegramReportPartInFlight: true,
+      reportLeaseExpiresAt: new Date(Date.now() + 5 * 60_000),
+    })
+    .where(
+      and(
+        eq(scheduledAgentRuns.id, runId),
+        eq(scheduledAgentRuns.reportLeaseToken, leaseToken),
+        eq(scheduledAgentRuns.reportStatus, "queued"),
+        eq(scheduledAgentRuns.telegramReportPartsSent, index),
+        eq(scheduledAgentRuns.telegramReportPartInFlight, false)
+      )
+    )
+    .returning({ id: scheduledAgentRuns.id });
+  if (!row)
+    throw new Error(
+      "The scheduled Telegram delivery lease is no longer active."
+    );
+}
+
+export async function confirmTelegramReportPart(
+  runId: string,
+  leaseToken: string,
+  nextPart: number
+) {
+  const [row] = await db
+    .update(scheduledAgentRuns)
+    .set({
+      telegramReportPartInFlight: false,
+      telegramReportPartsSent: nextPart,
+    })
+    .where(
+      and(
+        eq(scheduledAgentRuns.id, runId),
+        eq(scheduledAgentRuns.reportLeaseToken, leaseToken),
+        eq(scheduledAgentRuns.reportStatus, "queued"),
+        eq(scheduledAgentRuns.telegramReportPartInFlight, true),
+        eq(scheduledAgentRuns.telegramReportPartsSent, nextPart - 1)
+      )
+    )
+    .returning({ id: scheduledAgentRuns.id });
+  if (!row)
+    throw new Error(
+      "The Telegram report acknowledgement could not be recorded."
+    );
+}
+
+export async function suppressUncertainTelegramReport(
+  runId: string,
+  leaseToken: string,
+  reason: string
+) {
+  await db
+    .update(scheduledAgentRuns)
+    .set({
+      reportStatus: "suppressed",
+      lastError: reason.slice(0, 2000),
+      reportLeaseToken: null,
+      reportLeaseExpiresAt: null,
+      updatedAt: new Date(),
+    })
+    .where(
+      and(
+        eq(scheduledAgentRuns.id, runId),
+        eq(scheduledAgentRuns.reportLeaseToken, leaseToken),
+        eq(scheduledAgentRuns.reportStatus, "queued")
+      )
+    );
+}
+
 export async function releaseScheduledReport(
   runId: string,
   leaseToken: string,
@@ -725,6 +903,7 @@ export async function releaseScheduledReport(
       lastError: errorMessage.slice(0, 2_000),
       reportLeaseExpiresAt: null,
       reportLeaseToken: null,
+      telegramReportPartInFlight: false,
       reportStatus: "pending",
       updatedAt: new Date(),
     })
@@ -741,10 +920,13 @@ export async function releaseScheduledReport(
 export async function finalizeScheduledReport(
   runId: string,
   leaseToken: string,
-  reportStatus: "delivered" | "suppressed"
+  reportStatus: "delivered" | "suppressed",
+  options?: { invitationRevoked: true }
 ) {
+  // A reporting model cannot suppress outstanding input. Revoked Telegram
+  // invitations are terminal and must never cause later recovery sends.
   const reportableRunStatus =
-    reportStatus === "suppressed"
+    reportStatus === "suppressed" && !options?.invitationRevoked
       ? inArray(scheduledAgentRuns.status, ["completed", "dead_letter"])
       : inArray(scheduledAgentRuns.status, [
           "completed",

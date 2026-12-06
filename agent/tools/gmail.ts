@@ -9,6 +9,7 @@ import {
   updateGmail,
 } from "@agent/lib/google-workspace/gmail";
 import { resolveModeValue } from "@agent/lib/mode";
+import { onDemandInChat } from "@agent/lib/chat-tools";
 
 export const gmailSearch = defineTool({
   description:
@@ -66,10 +67,10 @@ export const gmailSend = defineTool({
 export default defineDynamic((context) =>
   resolveModeValue(context, {
     interactive: {
-      "gmail-read-thread": gmailReadThread,
-      "gmail-search": gmailSearch,
-      "gmail-send": gmailSend,
-      "gmail-update": gmailUpdate,
+      "gmail-read-thread": onDemandInChat(context, gmailReadThread),
+      "gmail-search": onDemandInChat(context, gmailSearch),
+      "gmail-send": onDemandInChat(context, gmailSend),
+      "gmail-update": onDemandInChat(context, gmailUpdate),
     },
     "scheduled-worker": {
       "gmail-read-thread": gmailReadThread,

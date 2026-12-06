@@ -31,6 +31,7 @@ describe("source layout", () => {
       "browser",
       "components",
       "hooks",
+      "telegram-chart-viewer",
       "trpc",
     ]);
     expect(files("web")).toEqual([]);
@@ -40,7 +41,11 @@ describe("source layout", () => {
       "environment",
       "google-workspace",
       "identity",
+      "market-data",
+      "market-instruments",
+      "personal-memory",
       "schedules",
+      "telegram-chart",
       "user-profile",
       "vault",
       "workstreams",

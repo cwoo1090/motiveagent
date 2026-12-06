@@ -1,6 +1,6 @@
-import { readFile, readdir } from "node:fs/promises";
 import { PGlite } from "@electric-sql/pglite";
 import { drizzle } from "drizzle-orm/pglite";
+import { migrate } from "drizzle-orm/pglite/migrator";
 import type { Fact } from "eve/events";
 import type { defineHook } from "eve/hooks";
 import { afterEach, expect, it, vi } from "vitest";
@@ -19,18 +19,8 @@ it.each(["result", "nothing_to_report"] as const)(
   "finalizes a scheduled browser turn with %s using the production hook and database",
   async (kind) => {
     database = new PGlite();
-    const migrations = (await readdir("db/migrations"))
-      .filter((name) => name.endsWith(".sql"))
-      .toSorted();
-    for (const filename of migrations) {
-      // oxlint-disable-next-line eslint/no-await-in-loop -- Apply migrations in journal order.
-      const source = await readFile(`db/migrations/${filename}`, "utf8");
-      for (const statement of source.split("--> statement-breakpoint")) {
-        // oxlint-disable-next-line eslint/no-await-in-loop -- Each migration statement depends on its predecessors.
-        if (statement.trim()) await database.exec(statement);
-      }
-    }
     const localDatabase = drizzle(database, { schema });
+    await migrate(localDatabase, { migrationsFolder: "db/migrations" });
     const Database = await import("@db");
     // SAFETY: The test substitutes the owning database driver with the same Drizzle schema.
     // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- PGlite implements the query surface this integration exercises.

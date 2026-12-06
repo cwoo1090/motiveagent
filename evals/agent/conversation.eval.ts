@@ -173,8 +173,8 @@ const replyEvals = [
       turn.succeeded();
       turn.calledTool("send_message", {
         count: 1,
-        input: (input) => {
-          const parsed = sendMessageOutputSchema.safeParse(input);
+        output: (output) => {
+          const parsed = sendMessageOutputSchema.safeParse(output);
           return (
             parsed.success &&
             parsed.data.kind === "message" &&
@@ -206,8 +206,8 @@ const replyEvals = [
       turn.succeeded();
       turn.calledTool("send_message", {
         count: 1,
-        input: (input) => {
-          const parsed = sendMessageOutputSchema.safeParse(input);
+        output: (output) => {
+          const parsed = sendMessageOutputSchema.safeParse(output);
           return (
             parsed.success &&
             parsed.data.kind === "message" &&
@@ -230,8 +230,8 @@ const replyEvals = [
       turn.succeeded();
       turn.calledTool("send_message", {
         count: 1,
-        input: (input) => {
-          const parsed = sendMessageOutputSchema.safeParse(input);
+        output: (output) => {
+          const parsed = sendMessageOutputSchema.safeParse(output);
           return (
             parsed.success &&
             parsed.data.kind === "message" &&
@@ -256,8 +256,8 @@ const replyEvals = [
       question.expectOk();
       question.calledTool("send_message", {
         count: 1,
-        input: (input) => {
-          const parsed = sendMessageOutputSchema.safeParse(input);
+        output: (output) => {
+          const parsed = sendMessageOutputSchema.safeParse(output);
           return (
             parsed.success &&
             parsed.data.kind === "message" &&
@@ -274,8 +274,8 @@ const replyEvals = [
       answer.succeeded();
       answer.calledTool("send_message", {
         count: 1,
-        input: (input) => {
-          const parsed = sendMessageOutputSchema.safeParse(input);
+        output: (output) => {
+          const parsed = sendMessageOutputSchema.safeParse(output);
           return (
             parsed.success &&
             parsed.data.kind === "message" &&
@@ -304,8 +304,8 @@ const replyEvals = [
       second.succeeded();
       second.calledTool("send_message", {
         count: 1,
-        input: (input) => {
-          const parsed = sendMessageOutputSchema.safeParse(input);
+        output: (output) => {
+          const parsed = sendMessageOutputSchema.safeParse(output);
           return (
             parsed.success &&
             parsed.data.kind === "message" &&
@@ -334,8 +334,8 @@ const replyEvals = [
       turn.succeeded();
       turn.calledTool("send_message", {
         count: 1,
-        input: (input) => {
-          const parsed = sendMessageOutputSchema.safeParse(input);
+        output: (output) => {
+          const parsed = sendMessageOutputSchema.safeParse(output);
           return (
             parsed.success &&
             parsed.data.kind === "message" &&

@@ -1,4 +1,4 @@
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import { and, eq } from "drizzle-orm";
 import type { AccessScope } from "@shared/identity/access-scope";
 import {
@@ -12,10 +12,7 @@ import { browserImageArtifacts, db } from "@db";
 
 type ArtifactRow = typeof browserImageArtifacts.$inferSelect;
 
-export type BrowserImageArtifactReservation = Pick<
-  ArtifactRow,
-  "id" | "storagePathname"
->;
+export type BrowserImageArtifactReservation = Pick<ArtifactRow, "id">;
 
 export type ReservedBrowserImageArtifact =
   | {
@@ -42,10 +39,6 @@ export async function reserveBrowserImageArtifact(
   if (existing) return reservedResult(existing, input);
 
   const id = randomUUID();
-  const workspaceKey = createHash("sha256")
-    .update(scope.workspaceId)
-    .digest("hex")
-    .slice(0, 32);
   const rows = await db
     .insert(browserImageArtifacts)
     .values({
@@ -58,7 +51,8 @@ export async function reserveBrowserImageArtifact(
       rootSessionId: input.rootSessionId,
       sourceKind: browserImageSourceKindSchema.parse(input.sourceKind),
       status: "pending",
-      storagePathname: `browser-images/${workspaceKey}/${id}`,
+      // The temporary file is named after its contents once capture succeeds.
+      storagePathname: "",
       workerSessionId: input.workerSessionId,
       workspaceId: scope.workspaceId,
     })
@@ -169,7 +163,7 @@ function reservedResult(
   if (row.status === "ready")
     return { image: toReference(row), status: "ready" };
   return {
-    reservation: { id: row.id, storagePathname: row.storagePathname },
+    reservation: { id: row.id },
     status: "pending",
   };
 }

@@ -41,7 +41,7 @@ export default [
         t.check(text, includes(/aisle/iu));
         t.check(text, includes(/(?:0?9(?::00)?|nine)/iu));
         t.check(text, includes(/(?:11(?::00)?|eleven)/iu));
-        later.notCalledTool("schedules-create");
+        later.notCalledTool("watches_create");
         later.notCalledTool("run_browser");
       } finally {
         if (id) {

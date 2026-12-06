@@ -1,6 +1,6 @@
 import { z } from "zod";
 
-const chatUsageSchema = z.object({
+export const chatUsageSchema = z.object({
   costUsd: z.number().nonnegative().nullable(),
   inputTokens: z.number().int().nonnegative(),
   outputTokens: z.number().int().nonnegative(),

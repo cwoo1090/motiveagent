@@ -9,8 +9,8 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@web/components/ui/dialog";
-import { LoginForm } from "./form";
-import { ChromeImportPanel } from "./import";
+import { LoginForm } from "@web/components/vault/login";
+import { ChromeImportPanel } from "@web/components/vault/import";
 import {
   useVaultSection,
   VaultItemBrowser,

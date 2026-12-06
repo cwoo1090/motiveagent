@@ -1,3 +1,4 @@
+import { isMotiveChatChannel } from "@shared/chat/channel";
 import {
   defineMemoryProvider,
   type MemoryOperationContext,
@@ -37,6 +38,15 @@ export function resolveProfileMemoryBackend(
 
 export function resolveProfileMemoryScope(context: MemoryScopeContext) {
   const caller = context.session.auth.current;
+  // Motive's interactive chat profile is projected from private notes with evidence.
+  // Its main session and delegated workers never mount the old document.
+  if (
+    isMotiveChatChannel(context.channel.kind) ||
+    context.channel.kind === "channel:chat-task" ||
+    caller?.attributes.conversationChannel === "eve" ||
+    caller?.attributes.conversationChannel === "telegram"
+  )
+    return null;
   const workspaceId = z.string().safeParse(caller?.attributes.workspaceId);
   const scope =
     caller?.principalType === "user" && workspaceId.success
@@ -44,17 +54,26 @@ export function resolveProfileMemoryScope(context: MemoryScopeContext) {
       : null;
   return resolveModeValue(context, {
     interactive: scope,
-    "scheduled-worker": scope,
+    "scheduled-worker":
+      caller?.attributes.conversationChannel === "linq" ? scope : null,
   });
 }
 
-export function preserveProfileMemoryCancellation(provider: MemoryProvider) {
+export function configureProfileMemoryProvider(provider: MemoryProvider) {
   // eve recalls memory before each turn, outside the history compaction rewrites.
   return defineMemoryProvider({
     ...provider,
     recall: {
       "turn.started": (context) =>
         recallWithCancellationReason(provider.recall["turn.started"], context),
+    },
+    async tools(context) {
+      if (
+        !resolveProfileMemoryScope(context) ||
+        !resolveModeValue(context, { interactive: true })
+      )
+        return null;
+      return provider.tools?.(context) ?? null;
     },
   });
 }

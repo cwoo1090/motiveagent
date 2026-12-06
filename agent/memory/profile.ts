@@ -2,14 +2,14 @@ import { defineMemory } from "eve/memory";
 import { fileMemory } from "eve/memory/file";
 import { vercelBlob } from "eve/memory/file/vercel";
 import {
-  preserveProfileMemoryCancellation,
+  configureProfileMemoryProvider,
   resolveProfileMemoryBackend,
   resolveProfileMemoryScope,
 } from "../lib/profile-memory";
 import { env } from "@shared/environment";
 
 const backend = resolveProfileMemoryBackend(env);
-const provider = preserveProfileMemoryCancellation(
+const provider = configureProfileMemoryProvider(
   backend.kind === "vercel-blob"
     ? fileMemory({
         backend: vercelBlob(backend.options),

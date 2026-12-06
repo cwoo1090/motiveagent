@@ -18,17 +18,42 @@ function toolFiles(directory: string, root = directory): string[] {
 }
 
 describe("root and worker capability boundaries", () => {
+  it("registers Telegram through the authenticated channel adapter", () => {
+    expect(readFileSync("agent/channels/telegram.ts", "utf8").trim()).toBe(
+      'export { default } from "@agent/lib/telegram-pilot-channel";'
+    );
+  });
+
   it("keeps root coordination separate from browser execution", () => {
     expect(rootAgent.defaultTools).toBe(false);
     expect(toolFiles(rootTools)).toEqual([
+      "annotate_price_chart.ts",
       "ask_question.ts",
       "calendar.ts",
+      "chat-tasks.ts",
       "contacts.ts",
+      "create_price_chart.ts",
+      "exa_search.ts",
+      "filings.ts",
+      "finish-chat-task.ts",
+      "get_investor_flow.ts",
+      "get_market_candles.ts",
+      "get_market_quote.ts",
+      "get_sector_performance.ts",
       "gmail.ts",
+      "import_public_table.ts",
+      "inspect_chart_series.ts",
+      "list_analysis_snapshots.ts",
       "messaging.ts",
+      "openrouter_web_search.ts",
+      "prepare_comparison_image.ts",
+      "read_uploaded_document.ts",
       "run_browser.ts",
+      "run_python.ts",
       "schedules.ts",
+      "summarize_table.ts",
       "vault.ts",
+      "watches.ts",
       "web_fetch.ts",
       "web_search.ts",
     ]);
@@ -44,8 +69,12 @@ describe("root and worker capability boundaries", () => {
       "agent/instructions/content/role/interactive.md",
       "utf8"
     );
-    expect(rootInstructions).toContain(
-      "Perform public research, source discovery, comparisons, and current-information lookups directly with `web_search`"
+    const researchInstructions = readFileSync(
+      "agent/instructions/content/research.md",
+      "utf8"
+    );
+    expect(researchInstructions).toContain(
+      "Use search for public discovery and `web_fetch` to read a known page."
     );
     expect(rootInstructions).toContain(
       "try `web_fetch` before browser automation"
@@ -110,7 +139,7 @@ describe("root and worker capability boundaries", () => {
       const source = readFileSync(`${workerTools}/${tool}.ts`, "utf8");
       expect(source).toContain("defineTool(");
       expect(source).not.toContain("defineDynamic(");
-      expect(source).toContain("requireWorkerScope(context)");
+      expect(source).toContain("requireWorkerScope(context");
     }
     expect(existsSync(`${workerRoot}/hooks/session-owner.ts`)).toBe(true);
     expect(existsSync(`${workerRoot}/skills/browser-execution/SKILL.md`)).toBe(
@@ -121,7 +150,7 @@ describe("root and worker capability boundaries", () => {
       "utf8"
     );
     expect(semanticBrowser).toContain("defineDynamic(");
-    expect(semanticBrowser).toContain("requireWorkerScope(context)");
+    expect(semanticBrowser).toContain("requireWorkerScope(context");
     expect(semanticBrowser).toContain('from "@onkernel/browser-loop"');
     const workerInstructions = readFileSync(
       `${workerRoot}/instructions.md`,
@@ -153,7 +182,7 @@ describe("root and worker capability boundaries", () => {
     expect(existsSync(`${workerRoot}/lib/owned-browser.ts`)).toBe(true);
 
     expect(readFileSync(`${workerRoot}/lib/kernel.ts`, "utf8")).toContain(
-      "new Kernel("
+      "@shared/browser/kernel"
     );
     for (const tool of [
       "capture_browser_image",

@@ -7,6 +7,7 @@ import {
   listCalendarEvents,
 } from "@agent/lib/google-workspace/calendar";
 import { resolveModeValue } from "@agent/lib/mode";
+import { onDemandInChat } from "@agent/lib/chat-tools";
 
 export const calendarListEvents = defineTool({
   description:
@@ -51,9 +52,12 @@ export const calendarCreateEvent = defineTool({
 export default defineDynamic((context) =>
   resolveModeValue(context, {
     interactive: {
-      "calendar-check-availability": calendarCheckAvailability,
-      "calendar-create-event": calendarCreateEvent,
-      "calendar-list-events": calendarListEvents,
+      "calendar-check-availability": onDemandInChat(
+        context,
+        calendarCheckAvailability
+      ),
+      "calendar-create-event": onDemandInChat(context, calendarCreateEvent),
+      "calendar-list-events": onDemandInChat(context, calendarListEvents),
     },
     "scheduled-worker": {
       "calendar-check-availability": calendarCheckAvailability,

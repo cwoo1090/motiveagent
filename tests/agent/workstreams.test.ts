@@ -71,7 +71,9 @@ describe("workstream memory", () => {
   it("recalls an undertaking in a new session and preserves a corrected constraint", async () => {
     const firstContext = context("first");
     const tools = await workstreamMemory.provider.tools(firstContext);
-    if (!tools) throw new Error("Expected interactive workstream tools.");
+    if (!tools || !("save" in tools)) {
+      throw new Error("Expected interactive workstream tools.");
+    }
     const first = await tools.save.execute(
       { id: "autumn-trip", expectedRevision: 0, content },
       { ...firstContext, callId: "save", toolName: "workstreams__save" }
@@ -83,7 +85,9 @@ describe("workstream memory", () => {
       await workstreamMemory.provider.recall["turn.started"](later);
     expect(recall?.messages[0]?.content).toContain("Autumn trip");
     const laterTools = await workstreamMemory.provider.tools(later);
-    if (!laterTools) throw new Error("Expected tools in the later session.");
+    if (!laterTools || !("save" in laterTools)) {
+      throw new Error("Expected tools in the later session.");
+    }
     expect(
       await laterTools.read.execute(
         { id: "autumn-trip" },
@@ -113,6 +117,29 @@ describe("workstream memory", () => {
         "first"
       )
     ).rejects.toThrow("changed");
+  });
+
+  it("recalls an existing workstream and offers read tools to research tasks", async () => {
+    await saveWorkstream(
+      alice,
+      "key-a",
+      { id: "autumn-trip", expectedRevision: 0, content },
+      "save",
+      "first"
+    );
+    const worker = context("research-session", "chat-task-worker");
+    expect(workstreamMemory.scope(worker)).toBe(alice.workspaceId);
+    const recall =
+      await workstreamMemory.provider.recall["turn.started"](worker);
+    expect(recall?.messages[0]?.content).toContain("Autumn trip");
+    const tools = await workstreamMemory.provider.tools(worker);
+    expect(Object.keys(tools ?? {}).toSorted()).toEqual(["find", "read"]);
+    expect(
+      await tools?.read.execute(
+        { id: "autumn-trip" },
+        { ...worker, callId: "read", toolName: "workstreams__read" }
+      )
+    ).toMatchObject({ content });
   });
 
   it("isolates records by both authenticated workspace and Eve memory scope", async () => {

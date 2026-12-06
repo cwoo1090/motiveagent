@@ -1,0 +1,2 @@
+ALTER TABLE "personal_memory_captures" ADD COLUMN "skip_reason" text;--> statement-breakpoint
+ALTER TABLE "personal_memory_captures" ADD CONSTRAINT "memory_capture_skip_reason_disposition" CHECK ("personal_memory_captures"."skip_reason" is null or "personal_memory_captures"."disposition" = 'skipped');

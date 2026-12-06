@@ -86,7 +86,11 @@ export default defineHook({
         if (!completion.success) return;
         await finishTrace(ctx, ctx.now.toISOString(), {
           resultMessage: completion.data.message,
-          status: completion.data.status,
+          status:
+            completion.data.status === "awaiting_login" ||
+            completion.data.status === "awaiting_browser_input"
+              ? "success"
+              : completion.data.status,
         });
       } catch (error) {
         logTraceFailure(ctx.session.id, error);

@@ -1,9 +1,12 @@
-import {
+import type { DialogReview } from "./dialog/review";
+import { z } from "zod";
+import type {
   LoopExecutionResources,
-  type BrowserRefState,
-  type LoopToolExecutionResult,
-  type LoopToolSpec,
+  BrowserRefState,
+  LoopToolExecutionResult,
+  LoopToolSpec,
 } from "@onkernel/browser-loop";
+import { checkBrowserDialog, forgetBrowserDialogs } from "./dialog/repetition";
 import { defineState } from "eve/context";
 import { kernel } from "@agent/subagents/browser-agent/lib/kernel";
 
@@ -20,9 +23,25 @@ export async function executeBrowserLoopTool(
   sessionId: string,
   spec: LoopToolSpec,
   input: Record<string, unknown>,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  interactionTurn?: string,
+  dialogReview?: DialogReview
 ) {
   return withBrowserLoopSessionLock(sessionId, async () => {
+    if (interactionTurn) {
+      const tab =
+        spec.name === "browser_act"
+          ? (z.string().safeParse(input.tab_id).data ??
+            refStates.get()[sessionId]?.activeTargetId)
+          : undefined;
+      await checkBrowserDialog(
+        sessionId,
+        interactionTurn,
+        signal,
+        tab,
+        dialogReview
+      );
+    }
     const resources = await resourcesFor(sessionId, signal);
     let output: LoopToolExecutionResult | undefined;
 
@@ -41,6 +60,7 @@ export async function disposeBrowserLoopSession(sessionId: string) {
   await withBrowserLoopSessionLock(sessionId, async () => {
     const resources = resourcesBySession.get(sessionId);
     resourcesBySession.delete(sessionId);
+    forgetBrowserDialogs(sessionId);
     refStates.update((current) => {
       const { [sessionId]: _removed, ...remaining } = current;
       return remaining;
@@ -63,10 +83,13 @@ async function resourcesFor(sessionId: string, signal?: AbortSignal) {
   const cached = resourcesBySession.get(sessionId);
   if (cached) return cached;
 
-  const browser = await kernel.browsers.retrieve(sessionId, {}, { signal });
+  const [browser, { LoopExecutionResources: Resources }] = await Promise.all([
+    kernel.browsers.retrieve(sessionId, {}, { signal }),
+    import("@onkernel/browser-loop"),
+  ]);
 
   type Options = ConstructorParameters<typeof LoopExecutionResources>[0];
-  const resources = new LoopExecutionResources({
+  const resources = new Resources({
     browser,
     // SAFETY: Browser Loop pins an older nominal Kernel SDK type, while the shared client is API-compatible with that exact runtime contract.
     // oxlint-disable-next-line anti-slop/no-chained-type-assertions, typescript/no-unsafe-type-assertion -- the assertion bridges duplicate nominal SDK installations at the vendor boundary
@@ -80,7 +103,7 @@ async function resourcesFor(sessionId: string, signal?: AbortSignal) {
   return resources;
 }
 
-async function withBrowserLoopSessionLock<T>(
+export async function withBrowserLoopSessionLock<T>(
   sessionId: string,
   operation: () => Promise<T>
 ) {

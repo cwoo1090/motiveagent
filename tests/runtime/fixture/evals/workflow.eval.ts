@@ -71,6 +71,58 @@ function checkTaskCancelled(t: EveEvalContext, turn: EveEvalTurn) {
 export default [
   defineEval({
     description:
+      "A follow-up before the first answer interrupts generation and combines both requests",
+    async test(t) {
+      const session = await t.session();
+      const pending = await session.start("Summarize the Korean market");
+      const first = await pending.waitForEvent("turn.started");
+      await pending.waitForEvent("model.started");
+      const followUp = "Add the US market";
+      const combined = await session.send(followUp, { turnPolicy: undefined });
+      combined.expectOk();
+      const original = await pending.result();
+      t.check(original.reply, equals("Korea and US in one answer."));
+      t.check(combined.reply, equals("Korea and US in one answer."));
+      const followedTurns = combined.events.flatMap((event) =>
+        event.type === "delivery.consumed" &&
+        event.data.parts.some(
+          (part) => part.kind === "text" && part.text === followUp
+        )
+          ? [event.data.turnId]
+          : []
+      );
+      t.check(followedTurns, equals([first.data.turnId]));
+    },
+  }),
+  ...(
+    [
+      ["Solo chart", 1, 1],
+      ["Parallel charts", 2, 2],
+    ] as const
+  ).map(([request, expectedTools, expectedRuns]) =>
+    defineEval({
+      description: `Runs ${request} with the single-call completion policy`,
+      async test(t) {
+        const session = await t.session();
+        const result = await session.send(request);
+        result.expectOk();
+        t.check(
+          result.events.filter(
+            (e) =>
+              e.type === "call.requested" &&
+              e.data.capability.name === "chart_receipt_fixture"
+          ).length,
+          equals(expectedTools)
+        );
+        t.check(
+          result.events.filter((e) => e.type === "model.requested").length,
+          equals(expectedRuns)
+        );
+      },
+    })
+  ),
+  defineEval({
+    description:
       "Completes background browser work and resumes the same structured worker",
     async test(t) {
       const first = await t.send("Start");
@@ -87,10 +139,59 @@ export default [
     },
   }),
   defineEval({
+    description:
+      "Delivers text-only browser JSON in the original structured worker turn",
+    async test(t) {
+      const turn = await t.send("Start with final JSON");
+      turn.expectOk();
+      const call = turn.requireToolCall("run_browser", { status: "completed" });
+      t.check(
+        taskCompletionOutputSchema.parse(call.output),
+        equals({
+          status: "success",
+          message: "Verified text completion",
+          images: [],
+        })
+      );
+      const opened = turn.events.find(
+        (event) =>
+          event.type === "child.opened" && event.data.name === "browser-agent"
+      );
+      if (opened?.type !== "child.opened")
+        throw new Error("Missing browser worker session.");
+      const events = turn.session
+        .agent(opened)
+        .stream({ follow: false, signal: t.abortSignal });
+      let modelCalls = 0;
+      for await (const event of events) {
+        if (event.type === "model.requested") modelCalls++;
+      }
+      t.check(modelCalls, equals(1));
+    },
+  }),
+  defineEval({
+    description:
+      "Requires only the native reply call when recovering malformed browser output",
+    async test(t) {
+      const turn = await t.send("Start recovery");
+      turn.expectOk();
+      const call = turn.requireToolCall("run_browser", { status: "completed" });
+      t.check(
+        taskCompletionOutputSchema.parse(call.output),
+        equals({
+          status: "failure",
+          message: "Insufficient fixture evidence",
+          images: [],
+        })
+      );
+    },
+  }),
+  defineEval({
     description: "Cancels admitted browser work while a child tool is running",
     async test(t) {
       const session = await t.session();
       const live = await session.start("Wait");
+      const first = await live.waitForEvent("turn.started");
       const task = await live.waitForEvent("task.started", {
         data: { name: "run_browser" },
       });
@@ -112,10 +213,21 @@ export default [
       await waitForToolMarker(opened.data.sessionId, "started", t.abortSignal);
 
       // The turn holds for the working task, so this steers it into eve__task_cancel.
-      const cancelled = await session.send(`Cancel:${task.data.taskId}`, {
-        turnPolicy: "steer",
+      const correction = `Cancel:${task.data.taskId}`;
+      // Override the eval driver's queue default to exercise the channel default.
+      const cancelled = await session.send(correction, {
+        turnPolicy: undefined,
       });
       cancelled.expectOk();
+      const consumed = cancelled.events.flatMap((event) =>
+        event.type === "delivery.consumed" &&
+        event.data.parts.some(
+          (part) => part.kind === "text" && part.text === correction
+        )
+          ? [event.data.turnId]
+          : []
+      );
+      t.check(consumed, equals([first.data.turnId]));
       await live.result();
       checkTaskCancelled(t, cancelled);
 

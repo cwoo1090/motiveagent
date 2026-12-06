@@ -1,5 +1,8 @@
 import { readFile } from "node:fs/promises";
 import { PGlite } from "@electric-sql/pglite";
+import { readMigrationFiles } from "drizzle-orm/migrator";
+import { drizzle } from "drizzle-orm/pglite";
+import { migrate } from "drizzle-orm/pglite/migrator";
 import { afterEach, describe, expect, it } from "vitest";
 
 const databases: PGlite[] = [];
@@ -106,6 +109,122 @@ describe("database migrations", () => {
       { columnName: "reply_anchor_message_id" },
     ]);
   });
+
+  it.each([
+    [
+      1796041739851,
+      "4be13a74b3f961a1d86bdb9cf28c9900cc4b9a9a07e84563c6bd8332ae58e3f1",
+    ],
+    [
+      1796106293138,
+      "fece881d911d2e7f361f3652cb0693af08d46b35b1eee21d783b5a8e886c0725",
+    ],
+  ])(
+    "preserves a chart recorded by the earlier migration %s",
+    async (when, hash) => {
+      const database = createDatabase();
+      await database.exec(`
+      CREATE SCHEMA drizzle;
+      CREATE TABLE drizzle.__drizzle_migrations (created_at bigint, hash text);
+      CREATE TABLE workspace_memberships (workspace_id text, user_id text, PRIMARY KEY (workspace_id, user_id));
+      CREATE TABLE chat_tasks (id text PRIMARY KEY);
+      INSERT INTO workspace_memberships VALUES ('w', 'u');
+    `);
+      await applyMigration(database, "0028_private_price_charts.sql");
+      await database.exec(`
+      INSERT INTO price_charts (workspace_id, created_by_user_id, snapshot) VALUES ('w', 'u', '{"symbol":"NET"}');
+      INSERT INTO chat_tasks SELECT 'task', id FROM price_charts;
+    `);
+      await database.query(
+        "INSERT INTO drizzle.__drizzle_migrations VALUES ($1, $2)",
+        [when, hash]
+      );
+      await applyMigration(database, "0028_private_price_charts.sql");
+      const charts = await database.query(`
+      SELECT price_charts.snapshot->>'symbol' AS symbol
+      FROM chat_tasks JOIN price_charts ON chat_tasks.chart_id = price_charts.id
+      WHERE chat_tasks.id = 'task'
+    `);
+      expect(charts.rows).toEqual([{ symbol: "NET" }]);
+    },
+    15_000
+  );
+
+  it.each(["fresh", "python", "chart"] as const)(
+    "migrates the %s database through both pilot branches and preserves its rows",
+    async (branch) => {
+      const database = createDatabase();
+      const config = { migrationsFolder: "db/migrations" };
+      const migrations = readMigrationFiles(config);
+      if (branch !== "fresh") {
+        // Both histories share 0000..0031. Their different 0032 entries have
+        // the exact bytes and timestamps retained at indexes 32 and 33 today.
+        const pilotIndex = branch === "python" ? 32 : 33;
+        const history = migrations.filter(
+          (_, index) => index < 32 || index === pilotIndex
+        );
+        await database.exec(`
+          CREATE SCHEMA drizzle;
+          CREATE TABLE drizzle.__drizzle_migrations (
+            id serial PRIMARY KEY, hash text NOT NULL, created_at bigint
+          )`);
+        /* oxlint-disable eslint/no-await-in-loop -- Historical SQL must run in ledger order. */
+        for (const migration of history) {
+          await database.exec(migration.sql.join("\n"));
+          await database.query(
+            "INSERT INTO drizzle.__drizzle_migrations (hash, created_at) VALUES ($1, $2)",
+            [migration.hash, migration.folderMillis]
+          );
+        }
+        /* oxlint-enable eslint/no-await-in-loop */
+        await database.exec(`
+          INSERT INTO workspaces (id) VALUES ('w');
+          INSERT INTO workspace_memberships (workspace_id, user_id, role) VALUES ('w', 'u', 'owner');
+          INSERT INTO agent_sessions (session_id, workspace_id, created_by_user_id) VALUES ('s', 'w', 'u');`);
+        if (branch === "python") {
+          await database.exec(
+            "INSERT INTO analysis_files (chat_session_id, sha256, content) VALUES ('s', 'file', 'retained')"
+          );
+        } else {
+          await database.exec(`
+            INSERT INTO chats (session_id, workspace_id, title) VALUES ('s', 'w', 'previous session');
+            INSERT INTO price_charts (workspace_id, created_by_user_id, snapshot) VALUES ('w', 'u', '{}');
+            INSERT INTO webchat_chart_publications (
+              id, namespace, workspace_id, user_id, scope_key, session_id, origin_turn_id,
+              origin_message_id, origin_text, original_chart_id, chart_id, text, observation, material_key, created_at
+            )
+            SELECT gen_random_uuid(), 'ns', 'w', 'u', 'scope', 's', 'turn', 'message',
+                   'question', id, id, 'retained', '{}', 'material', now() FROM price_charts;`);
+        }
+      }
+
+      const client = drizzle(database);
+      await migrate(client, config);
+      await migrate(client, config);
+      const tables = await database.query(`
+        SELECT table_name FROM information_schema.tables WHERE table_schema = 'public'
+          AND table_name IN ('analysis_snapshots', 'analysis_files', 'chart_close_watches',
+                             'webchat_chart_publications') ORDER BY table_name`);
+      expect(tables.rows).toEqual([
+        { table_name: "analysis_files" },
+        { table_name: "analysis_snapshots" },
+        { table_name: "chart_close_watches" },
+        { table_name: "webchat_chart_publications" },
+      ]);
+      await expect(
+        database.query(
+          "INSERT INTO analysis_files VALUES ('missing', 'hash', 'blocked')"
+        )
+      ).rejects.toThrow(/foreign key constraint/);
+      const retained = await database.query(
+        "SELECT content AS value FROM analysis_files UNION ALL SELECT text AS value FROM webchat_chart_publications"
+      );
+      expect(retained.rows).toEqual(
+        branch === "fresh" ? [] : [{ value: "retained" }]
+      );
+    },
+    15_000
+  );
 
   it("preserves legacy rows while enforcing constraints for new writes", async () => {
     const database = createDatabase();

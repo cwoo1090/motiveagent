@@ -2,6 +2,15 @@ import type { RouteHandlerArgs } from "eve/channels";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import * as AuthSession from "@db/services/auth/session";
 import * as SessionService from "@db/services/sessions";
+import * as InstallationSecrets from "@db/services/installation-secrets";
+import { isInvitedTelegramUser } from "@db/services/telegram-invitations";
+
+vi.mock(import("@db/services/telegram-invitations"), () => ({
+  isInvitedTelegramUser: vi
+    .fn<typeof isInvitedTelegramUser>()
+    .mockResolvedValue(true),
+}));
+import { signTelegramGoogleCallback } from "@shared/google-workspace/telegram-callback";
 import { authSessionFor } from "@tests/helpers/auth-session";
 import eveChannel, { sessionIdFromPath } from "@agent/channels/eve";
 
@@ -159,6 +168,56 @@ describe("Eve channel authentication", () => {
       error: "Connection callback not pending.",
       ok: false,
     });
+  });
+
+  it("checks a Telegram OAuth redirect against the signed attempt and authenticated owner's session", async () => {
+    const route = findRoute(
+      "GET",
+      "/eve/v1/connections/:name/callback/:attemptId/:token"
+    );
+    const secret = "x".repeat(48);
+    vi.spyOn(InstallationSecrets, "getInstallationSecrets").mockResolvedValue({
+      betterAuthSecret: secret,
+      secretEncryptionKey: "a".repeat(64),
+      version: 1,
+    });
+    const token = "eve:inbox:v1:eve:session:wrun_telegram:inbox";
+    const callback = signTelegramGoogleCallback(
+      `https://assistant.example/eve/v1/connections/google/callback/attempt/${encodeURIComponent(token)}`,
+      "telegram:123",
+      secret
+    );
+    const context = {
+      ...unexpectedRouteContext(),
+      params: { name: "google", attemptId: "attempt", token },
+    };
+    expect((await route.handler(new Request(callback), context)).status).toBe(
+      403
+    );
+    expect(isSessionOwnedMock).toHaveBeenCalledWith(
+      expect.objectContaining({ userId: "telegram:123" }),
+      "wrun_telegram"
+    );
+    isSessionOwnedMock.mockResolvedValue(true);
+    const tampered = await Promise.all(
+      [
+        callback.replace("telegram%3A123", "telegram%3A124"),
+        callback.replace("/attempt/", "/other/"),
+      ].map((url) => route.handler(new Request(url), context))
+    );
+    expect(tampered.map((result) => result.status)).toEqual([403, 403]);
+    // Eve receives the valid request, but this unit test has no pending workflow.
+    vi.mocked(isInvitedTelegramUser).mockResolvedValueOnce(false);
+    expect((await route.handler(new Request(callback), context)).status).toBe(
+      403
+    );
+    const response = await route.handler(new Request(callback), context);
+    expect(response.status).toBe(404);
+    expect(getAuthSessionMock).not.toHaveBeenCalled();
+    vi.advanceTimersByTime(16 * 60_000);
+    expect((await route.handler(new Request(callback), context)).status).toBe(
+      403
+    );
   });
 
   it("extracts session ids from paths and derived hook tokens", () => {

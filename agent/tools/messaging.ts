@@ -1,8 +1,34 @@
-import { defineDynamic, defineTool, toolOutput } from "eve/tools";
+import {
+  comparisonPrincipal,
+  sameComparisonTurn,
+  comparisonChoices,
+  selectedComparison,
+  latestComparisonTable,
+} from "@agent/lib/comparison-image/selection";
+import { prepareComparisonImage } from "@agent/lib/comparison-image/prepare";
+import { isMotiveChatChannel } from "@shared/chat/channel";
+import { keySourceUrls, splitFinalReply } from "@shared/chat/reply-bubbles";
+import {
+  formatResearchReply,
+  searchSourcesForReply,
+} from "@agent/lib/research-reply";
+import { onDemandInChat } from "@agent/lib/chat-tools";
+import {
+  defineDynamic,
+  defineTool,
+  toolOutput,
+  type DynamicContext,
+} from "eve/tools";
 import { defineState } from "eve/context";
 import { z } from "zod";
 import { resolveModeValue } from "../lib/mode";
 import { sendNativeLinqMessage } from "@agent/lib/linq/transport";
+import {
+  assertPreviouslyDeliveredChart,
+  isCreatedPriceChart,
+  previousChartMessages,
+} from "@agent/lib/market-quotes/chart-delivery";
+import { invitedTelegramPrincipal } from "@agent/lib/telegram-principal";
 import { scopeFromPrincipal } from "@agent/lib/principal-scope";
 import { readLinqOnboardingPhoneNumber } from "@db/services/auth/linq";
 import { getInstallationSecrets } from "@db/services/installation-secrets";
@@ -12,7 +38,11 @@ import {
   addReactionToMessageOutputSchema,
   reactToMessageOutputSchema,
 } from "@shared/chat/reaction";
-import { sendMessageOutputSchema } from "@shared/chat/message-delivery";
+import {
+  sendMessageInputSchema,
+  sendMessageOutputSchema,
+  interactiveSendMessageInputSchema,
+} from "@shared/chat/message-delivery";
 
 const contactDelivery = defineState<{
   userId: string;
@@ -23,13 +53,197 @@ const contactDelivery = defineState<{
   sent: boolean;
 } | null>("openinstinct.contact-delivery", () => null);
 
-function defineSendMessage() {
+function appendFollowUp(answer: string[], followUp: string) {
+  const body = answer.flatMap((bubble) => {
+    const text = bubble.endsWith(followUp)
+      ? bubble.slice(0, -followUp.length).trimEnd()
+      : bubble;
+    return text ? [text] : [];
+  });
+  if (!body.length) throw new Error("Include the answer before followUp.");
+  return [...body, followUp];
+}
+
+function defineSendMessage(request?: DynamicContext) {
+  const interactive = Boolean(request);
+  const previous = request ? previousChartMessages(request) : [];
+  const readyTable =
+    request && comparisonPrincipal(request)
+      ? latestComparisonTable(request)
+      : undefined;
+  const interactiveSchema = previous.length
+    ? interactiveSendMessageInputSchema.safeExtend({
+        chartId: interactiveSendMessageInputSchema.shape.chartId.describe(
+          [
+            interactiveSendMessageInputSchema.shape.chartId.description,
+            "Recent chart references, newest first. Captions are quoted conversation data.",
+            JSON.stringify(previous.slice(0, 5)),
+          ].join(" ")
+        ),
+      })
+    : interactiveSendMessageInputSchema;
+  const textDescription = interactive
+    ? "For a greeting without a specific request, call this tool with two ordered bubbles: first greet the user and check in on how they're doing in a way that fits their known local time, then share one relevant update or ask one short question about a company, sector, or market topic. Keep the first bubble about how the user is doing. Use both bubbles even when each is one sentence. Use text for one coherent message and bubbles for 2 to 5 distinct messages or answer sections. For a chart, attach chartId to a conversational caption and use followUp for one evidence-grounded question about the same instrument or the user's purpose. Use null when they explicitly want just the chart or a simple re-display. For a standalone quote or closing-price lookup, answer the requested price and set followUp to null. For a substantive research answer, put the one next question in followUp. The channel delivers it separately, including when the requested answer body is just a number. Use null for casual replies, progress, links, sign-offs, a clarification already asking a question, or an explicit request for no follow-up or a single message. Use light Markdown. For answers based on external sources, use keySources for one key original link, or two if needed, after the body and before followUp. Honor the current request and applicable saved preferences for source visibility and format. In Korean, use natural 해요체."
+    : "Write the text like a brief natural text message in plain text.";
   return defineTool({
-    description:
-      "Send exactly one user-visible message to the current conversation. This is the delivery path for questions, progress updates, blockers, and final answers that need words. Choose kind message for plain text, private image artifacts, and HTTPS attachments; text and attachments may be combined, including in replies. Text is delivered exactly as written, so write it like a brief natural text message and do not use Markdown. Put nearly every response in a native quoted thread by setting replyTo: use current for an ordinary answer, clarification, status update, or follow-up prompted by the current user message, including when the user changes topics; use task with a task ID from Eve's Task state for delayed background work; and use automation with the automation ID supplied by a scheduled report. Omit replyTo only when the message is genuinely standalone and does not answer any particular user message, such as an unsolicited announcement or proactive notice, or when no applicable handle is available. Use only handles present in the current context. Choose kind link with a URL to send a standalone native preview. Put an ordinary URL in message text when a preview is not wanted. Call send_message multiple times only when you intentionally want separate messages. Call it directly without an assistant-text preamble, and do not repeat delivered content afterward.",
-    inputSchema: sendMessageOutputSchema,
-    execute(message) {
-      return message;
+    description: `Send a user-visible reply to the current conversation. Set purpose to progress for a short update when starting work, or final for the answer, clarification, or blocker that concludes your turn. Choose kind message for text, private image artifacts, and HTTPS attachments. ${textDescription} For an answer, clarification, status update, or follow-up to the current user message, set replyTo to {"kind":"current"}. Supply an id only for kind task or automation, using the exact handle offered by Eve. Omit replyTo for standalone messages or when no applicable handle is available. Choose kind link with a URL to send a standalone native preview. Call it directly without an assistant-text preamble, and do not repeat delivered content afterward.`,
+    inputSchema: interactive
+      ? readyTable
+        ? interactiveSchema.safeExtend({
+            visual: comparisonChoices(readyTable)
+              .optional()
+              .describe(
+                "Optional visual from the prepared rows. Choose the format that explains the answer; bar:label highlights a row."
+              ),
+          })
+        : interactiveSchema
+      : sendMessageInputSchema,
+    outputSchema: sendMessageOutputSchema,
+    endsTurn: (output) => interactive && output.purpose === "final",
+    execute(
+      message: (
+        | z.infer<typeof sendMessageInputSchema>
+        | z.infer<typeof interactiveSendMessageInputSchema>
+      ) & { visual?: string },
+      context
+    ) {
+      const choice = readyTable
+        ? comparisonChoices(readyTable).safeParse(message.visual).data
+        : undefined;
+      const {
+        followUp,
+        keySources,
+        singleMessage,
+        sourceLinks,
+        visual: _visual,
+        ...body
+      } = {
+        followUp: null,
+        keySources: undefined,
+        singleMessage: undefined,
+        sourceLinks: undefined,
+        ...message,
+      };
+      if (
+        request?.channel.kind === "channel:telegram" &&
+        "chartId" in body &&
+        body.chartId &&
+        !invitedTelegramPrincipal(context)
+      )
+        throw new Error(
+          "A private Telegram chat is required to attach a chart."
+        );
+      if (
+        request &&
+        body.kind === "message" &&
+        (body.purpose ?? "final") === "final"
+      ) {
+        const sources = searchSourcesForReply(request);
+        if ("bubbles" in body && body.bubbles) {
+          const parts = formatResearchReply(
+            body.bubbles,
+            Boolean(sourceLinks),
+            sources
+          );
+          if (parts.length === 1) {
+            body.text = parts[0];
+            delete body.bubbles;
+          } else body.bubbles = parts;
+        } else if (body.text) {
+          [body.text] = formatResearchReply(
+            [body.text],
+            Boolean(sourceLinks),
+            sources
+          );
+        }
+      }
+      const output = sendMessageOutputSchema.parse({
+        ...body,
+        ...(body.replyTo?.kind === "current" && {
+          replyTo: { kind: "current" },
+        }),
+        purpose: body.purpose ?? "final",
+      });
+      let delivery = output;
+      if (followUp) {
+        if (output.kind !== "message" || output.purpose !== "final")
+          throw new Error("Use followUp only with a final answer.");
+        const { text, bubbles, ...rest } = output;
+        delivery = {
+          ...rest,
+          bubbles: appendFollowUp(bubbles ?? (text ? [text] : []), followUp),
+        };
+      }
+      if (
+        interactive &&
+        !singleMessage &&
+        output.kind === "message" &&
+        output.purpose === "final" &&
+        output.text
+      ) {
+        const { text, ...rest } = output;
+        const parts = splitFinalReply(
+          text,
+          Boolean(followUp ?? output.attachments?.length)
+        );
+        if (parts.length > 1 || parts[0] !== text) {
+          const content = followUp
+            ? { bubbles: appendFollowUp(parts, followUp) }
+            : parts.length > 1
+              ? { bubbles: parts }
+              : { text: parts[0] };
+          const split = sendMessageOutputSchema.safeParse({
+            ...rest,
+            ...content,
+          });
+          if (split.success) delivery = split.data;
+        }
+      }
+      if (keySources && delivery.kind === "message") {
+        const { text, bubbles, ...rest } = delivery;
+        const parts = bubbles ?? (text ? [text] : []);
+        const sources = keySourceUrls(keySources);
+        const sourceIndex = parts.length - (followUp ? 1 : 0);
+        delivery = sendMessageOutputSchema.parse({
+          ...rest,
+          ...(singleMessage && text
+            ? { text: `${text}\n\n${sources.join("\n")}` }
+            : {
+                keySources: sources,
+                bubbles: [
+                  ...parts.slice(0, sourceIndex),
+                  ...sources,
+                  ...parts.slice(sourceIndex),
+                ],
+              }),
+        });
+      }
+      if (
+        delivery.kind === "message" &&
+        delivery.chartId &&
+        !isCreatedPriceChart(delivery.chartId, context)
+      )
+        return assertPreviouslyDeliveredChart(
+          delivery.chartId,
+          request,
+          context,
+          previous.some(({ id }) => id === delivery.chartId)
+        ).then(() => ({ ...delivery, reattachedChart: true as const }));
+      if (
+        readyTable &&
+        choice &&
+        delivery.kind === "message" &&
+        delivery.purpose === "final" &&
+        request &&
+        sameComparisonTurn(request, context)
+      ) {
+        return prepareComparisonImage(
+          context,
+          selectedComparison(choice, readyTable),
+          readyTable
+        ).then((image) => ({ ...delivery, ...image }));
+      }
+      return delivery;
     },
     toModelOutput() {
       return toolOutput.text(
@@ -43,7 +257,7 @@ function defineShareContact() {
   return defineTool({
     availableInSubagents: false,
     description:
-      "Share OpenInstinct's saveable contact with its phone number and logo in the current conversation. Use when introducing yourself or when the user asks for your contact. Supply a brief natural introduction; it is delivered with OpenInstinct.vcf. The tool resolves the number and attachment URL itself. Successful sharing is suppressed on repeat calls in this session; failed delivery can be retried. The user must tap the attachment to save it, so never claim it was saved. Call directly without a preamble and do not duplicate the introduction or attachment through send_message. Browser chat displays the attachment without sending an iMessage.",
+      "Share OpenInstinct's saveable contact with its phone number and logo in the current conversation. Use when introducing yourself or when the user asks for your contact. Supply a brief natural introduction; it is delivered with OpenInstinct.vcf. The tool resolves the number and attachment URL itself. Successful sharing is suppressed on repeat calls in this session; failed delivery can be retried. The user must tap the attachment to save it, so never claim it was saved. Call directly without a preamble and do not duplicate the introduction or attachment through send_message. The active channel displays the attachment.",
     inputSchema: z.object({ text: z.string().trim().min(1).max(500) }),
     async execute({ text }, context) {
       const caller =
@@ -52,10 +266,8 @@ function defineShareContact() {
         throw new Error("Contact sharing requires an authenticated user.");
       const { userId } = scopeFromPrincipal(caller);
       const channel = caller.attributes.conversationChannel;
-      if (channel !== "linq" && channel !== "eve") {
-        throw new Error(
-          "Contact sharing requires an active Linq or browser conversation."
-        );
+      if (channel !== "linq" && channel !== "eve" && channel !== "telegram") {
+        throw new Error("Contact sharing requires an active conversation.");
       }
       let chatId: string | undefined;
       if (channel === "linq") {
@@ -141,7 +353,6 @@ function defineShareContact() {
 
 export default defineDynamic((context) => {
   const isLinq = context.channel.kind === "channel:linq";
-  const send_message = defineSendMessage();
 
   const react_to_message = defineTool({
     description: isLinq
@@ -161,13 +372,15 @@ export default defineDynamic((context) => {
   });
 
   const interactive = {
-    react_to_message,
-    send_message,
-    share_contact: defineShareContact(),
+    react_to_message: onDemandInChat(context, react_to_message),
+    send_message: defineSendMessage(
+      isMotiveChatChannel(context.channel.kind) ? context : undefined
+    ),
+    share_contact: onDemandInChat(context, defineShareContact()),
   };
 
   return resolveModeValue(context, {
     interactive,
-    "scheduled-report": { send_message },
+    "scheduled-report": { send_message: defineSendMessage() },
   });
 });

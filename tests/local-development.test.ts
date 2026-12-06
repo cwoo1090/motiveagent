@@ -48,7 +48,9 @@ describe("local development", supervisorTestOptions, () => {
       'composeArguments("port", "postgres", "5432")'
     );
     const migrate = developmentScript.indexOf('["db:migrate"]');
-    const application = developmentScript.indexOf('["dev:app"]');
+    const application = developmentScript.indexOf(
+      "await startWebChat(environment"
+    );
     const stop = developmentScript.indexOf('composeArguments("down")');
 
     expect(start).toBeGreaterThan(-1);
@@ -127,6 +129,44 @@ describe("local development", supervisorTestOptions, () => {
       "pnpm dev:app postgresql://postgres:postgres@127.0.0.1:49152/open_instinct",
       `compose --project-name ${project} down`,
     ]);
+  });
+
+  it("resumes Eve on loopback and shares the bound address with Next and the memory worker", async () => {
+    const result = await runSuccessfulSupervisor(true, ["--resume"]);
+    expect(result.code).toBe(0);
+    const commands = result.commands.trim().split("\n");
+    expect(commands).toContain(
+      "eve exec eve dev --no-ui --resume --host 127.0.0.1 --port 0"
+    );
+    expect(commands).toContain("web origin http://127.0.0.1:54678");
+    expect(commands).toContain("memory origin http://127.0.0.1:54678");
+    expect(commands).toContain("eve stopped");
+    expect(commands.at(-1)).toMatch(/ down$/u);
+  });
+
+  it("uses an externally managed Eve and database and passes the web server arguments through", async () => {
+    const result = await runSuccessfulSupervisor(
+      false,
+      ["--app-resume", "--port", "3917"],
+      "http://127.0.0.1:8081"
+    );
+    expect(result.code).toBe(0);
+    expect(result.commands.trim().split("\n")).toEqual([
+      "pnpm dev:app --port 3917 postgresql://postgres:postgres@127.0.0.1:49153/example",
+      "web origin http://127.0.0.1:8081",
+    ]);
+  });
+
+  it("keeps the application alive when the memory worker crashes, restarts it, and stops it before teardown", async () => {
+    const result = await runSuccessfulSupervisor(true);
+    expect(result.code).toBe(0);
+    const events = result.commands.trim().split("\n");
+    expect(events).toContain("memory crashed");
+    expect(events).toContain("memory restarted");
+    expect(events).toContain("app completed after restart");
+    expect(events).toContain("memory stopped");
+    expect(events.indexOf("memory stopped")).toBeLessThan(events.length - 1);
+    expect(events.at(-1)).toMatch(/ down$/u);
   });
 });
 
@@ -213,12 +253,38 @@ printf 'pnpm %s\\n' "$*" >> "$DEV_SUPERVISOR_LOG"
   };
 }
 
-async function runSuccessfulSupervisor() {
+async function runSuccessfulSupervisor(
+  crashFirstMemoryWorker = false,
+  launchArgs: string[] = [],
+  externalOrigin?: string
+) {
   const directory = await mkdtemp(join(tmpdir(), "open-instinct-dev-"));
   temporaryDirectories.push(directory);
   const logPath = join(directory, "commands.log");
   const dockerPath = join(directory, "docker");
   const pnpmPath = join(directory, "pnpm");
+  const workerProbe = join(directory, "worker-probe.mjs");
+  if (crashFirstMemoryWorker) {
+    await writeFile(
+      workerProbe,
+      `
+import { appendFileSync, existsSync, writeFileSync } from "node:fs";
+if (process.argv[1]?.endsWith("dev-personal-memory.ts")) {
+  const log = process.env.DEV_SUPERVISOR_LOG;
+  if (process.env.EVE_BASE_URL) appendFileSync(log, "memory origin " + process.env.EVE_BASE_URL + "\\n");
+  if (!existsSync(log + ".crashed")) {
+    writeFileSync(log + ".crashed", "");
+    appendFileSync(log, "memory crashed\\n");
+    process.exit(17);
+  }
+  process.on("SIGTERM", () => { appendFileSync(log, "memory stopped\\n"); process.exit(0); });
+  appendFileSync(log, "memory restarted\\n");
+  writeFileSync(log + ".ready", "");
+  await new Promise(() => setInterval(() => {}, 1000));
+}
+`
+    );
+  }
   await Promise.all([
     writeFile(
       dockerPath,
@@ -232,7 +298,25 @@ fi
     writeFile(
       pnpmPath,
       `#!/bin/sh
+if [ "$1" = "exec" ] && [ "$2" = "eve" ]; then
+  trap 'printf "eve stopped\n" >> "$DEV_SUPERVISOR_LOG"; exit 0' INT TERM HUP
+  printf 'eve %s\n' "$*" >> "$DEV_SUPERVISOR_LOG"
+  printf '[dev] server listening at http://127.0.0.1:54678\n'
+  while true; do /bin/sleep 0.05; done
+fi
 printf 'pnpm %s %s\n' "$*" "$DATABASE_URL" >> "$DEV_SUPERVISOR_LOG"
+if [ "$1" = "dev:app" ] && [ -n "$EVE_BASE_URL" ]; then
+  printf 'web origin %s\n' "$EVE_BASE_URL" >> "$DEV_SUPERVISOR_LOG"
+fi
+if [ "$1" = "dev:app" ] && [ -n "$NODE_OPTIONS" ]; then
+  i=0
+  while [ ! -f "$DEV_SUPERVISOR_LOG.ready" ] && [ "$i" -lt 80 ]; do
+    /bin/sleep 0.05
+    i=$((i+1))
+  done
+  [ -f "$DEV_SUPERVISOR_LOG.ready" ] || exit 62
+  printf 'app completed after restart\n' >> "$DEV_SUPERVISOR_LOG"
+fi
 `
     ),
   ]);
@@ -240,13 +324,21 @@ printf 'pnpm %s %s\n' "$*" "$DATABASE_URL" >> "$DEV_SUPERVISOR_LOG"
 
   const supervisor = spawn(
     process.execPath,
-    [new URL("../scripts/dev.ts", import.meta.url).pathname],
+    [new URL("../scripts/dev.ts", import.meta.url).pathname, ...launchArgs],
     {
       env: {
         DEV_SUPERVISOR_LOG: logPath,
         KERNEL_API_KEY: "test-kernel-key",
+        ...(externalOrigin && {
+          EVE_BASE_URL: externalOrigin,
+          DATABASE_URL:
+            "postgresql://postgres:postgres@127.0.0.1:49153/example",
+        }),
         NODE_ENV: "test",
         PATH: directory,
+        ...(crashFirstMemoryWorker && {
+          NODE_OPTIONS: `--import=${workerProbe}`,
+        }),
       },
       stdio: "ignore",
     }

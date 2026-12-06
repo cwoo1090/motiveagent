@@ -1,11 +1,57 @@
 import type { SessionStreamEvent } from "eve/client";
-import { calls, type CallObservation, type SessionView } from "eve/events";
-import type { EveMessagePart } from "eve/react";
+import { calls, type SessionView } from "eve/events";
+import { z } from "zod";
+import { browserLoginHandoffSchema } from "@shared/browser/live-view";
 import {
-  reactionTextFor,
-  reactToMessageToolResultSchema,
-} from "@shared/chat/reaction";
-import { sendMessageToolResultSchema } from "@shared/chat/message-delivery";
+  sentMessages as projectSentMessages,
+  type ChatDelivery as SharedChatDelivery,
+} from "@shared/chat/deliveries";
+
+export { chatTaskResultBubbles } from "@shared/chat/deliveries";
+
+export type ChatDelivery = SharedChatDelivery & { liveViewUrl?: string };
+
+const loginHandoffResult = z.object({
+  status: z.literal("awaiting_login"),
+  loginHandoff: browserLoginHandoffSchema,
+});
+
+export function sentMessages(view: SessionView) {
+  const messagesByTurn = new Map<string, ChatDelivery[]>(
+    projectSentMessages(view)
+  );
+  for (const call of calls(view, { kind: "tool", name: "run_browser" })) {
+    const handoff = loginHandoffResult.safeParse(call.output);
+    if (call.outcome !== "completed" || !call.turnId || !handoff.success)
+      continue;
+    const { liveViewUrl } = handoff.data.loginHandoff;
+    const delivery = messagesByTurn
+      .get(`${call.turnId}:assistant`)
+      ?.find(
+        (message) =>
+          message.purpose === "final" &&
+          message.parts.some(
+            (part) => part.type === "text" && part.text.includes(liveViewUrl)
+          )
+      );
+    if (!delivery || delivery.liveViewUrl) continue;
+
+    delivery.liveViewUrl = liveViewUrl;
+    delivery.parts = delivery.parts.flatMap((part) => {
+      if (part.type !== "text" || !part.text.includes(liveViewUrl))
+        return [part];
+      const text = part.text
+        .replace(/\[[^\]\n]+\]\(([^)\s]+)\)/gu, (link, href) =>
+          href === liveViewUrl ? "" : link
+        )
+        .replaceAll(liveViewUrl, "")
+        .replace(/\n{3,}/gu, "\n\n")
+        .trim();
+      return text ? [{ ...part, text }] : [];
+    });
+  }
+  return messagesByTurn;
+}
 
 export function messageTimestamps(events: readonly SessionStreamEvent[]) {
   const timestamps = imessageTimestamps(events);
@@ -29,85 +75,14 @@ export function imessageTimestamps(events: readonly SessionStreamEvent[]) {
   const timestamps = new Map<string, string>();
 
   for (const event of events) {
-    if (event.type === "delivery.consumed") {
+    if (event.type === "delivery.admitted") {
       timestamps.set(`${event.data.deliveryId}:user`, event.meta.at);
+    }
+    if (event.type === "delivery.consumed") {
+      const id = `${event.data.deliveryId}:user`;
+      if (!timestamps.has(id)) timestamps.set(id, event.meta.at);
     }
   }
 
   return timestamps;
 }
-
-export function sentMessages(view: SessionView) {
-  const messagesByTurn = new Map<
-    string,
-    { id: string; parts: EveMessagePart[]; timestamp?: string }[]
-  >();
-
-  for (const settled of calls(view, { kind: "tool" })) {
-    if (settled.state !== "completed" || settled.turnId === undefined) {
-      continue;
-    }
-    const result = toolResult(settled);
-    const delivery = sendMessageToolResultSchema.safeParse(result);
-    const reaction = reactToMessageToolResultSchema.safeParse(result);
-    const parts: EveMessagePart[] = [];
-    if (reaction.success) {
-      if (reaction.data.output.operation !== "add") continue;
-      parts.push({
-        state: "done",
-        text: reactionTextFor(reaction.data.output.type),
-        type: "text",
-      });
-    } else if (delivery.success) {
-      const { output } = delivery.data;
-      // Delivered text is plain and reaches the user verbatim. The chat view
-      // renders text parts as Markdown, so keep every line break as a hard break.
-      const text =
-        output.kind === "link"
-          ? output.url
-          : output.text?.replaceAll("\n", "  \n");
-      if (text) parts.push({ state: "done", text, type: "text" });
-      const attachments = output.kind === "message" ? output.attachments : [];
-      for (const attachment of attachments ?? []) {
-        parts.push({
-          filename: attachment.name,
-          mediaType: attachment.mimeType ?? defaultMediaType[attachment.kind],
-          type: "file",
-          url: attachment.url,
-        });
-      }
-    } else {
-      continue;
-    }
-
-    const turnMessageId = `${settled.turnId}:assistant`;
-    const messages = messagesByTurn.get(turnMessageId) ?? [];
-    messages.push({
-      id: `${turnMessageId}:${settled.callId}`,
-      parts,
-      timestamp: settled.endedAt,
-    });
-    messagesByTurn.set(turnMessageId, messages);
-  }
-
-  return messagesByTurn;
-}
-
-/**
- * The completed tool result shape the shared delivery schemas read: a v27
- * call carries its tool name on the call and its output on `call.settled`.
- */
-function toolResult(settled: CallObservation) {
-  return {
-    kind: "tool-result" as const,
-    output: settled.output,
-    toolName: settled.name,
-  };
-}
-
-const defaultMediaType = {
-  audio: "audio/*",
-  file: "application/octet-stream",
-  image: "image/*",
-  video: "video/*",
-} as const;

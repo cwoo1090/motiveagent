@@ -2,6 +2,7 @@ import { defineDynamic, defineTool } from "eve/tools";
 import { z } from "zod";
 import { searchGoogleContacts } from "@agent/lib/google-workspace/contacts";
 import { resolveModeValue } from "@agent/lib/mode";
+import { onDemandInChat } from "@agent/lib/chat-tools";
 
 export const contactsSearch = defineTool({
   description:
@@ -17,7 +18,9 @@ export const contactsSearch = defineTool({
 
 export default defineDynamic((context) =>
   resolveModeValue(context, {
-    interactive: { "contacts-search": contactsSearch },
+    interactive: {
+      "contacts-search": onDemandInChat(context, contactsSearch),
+    },
     "scheduled-worker": { "contacts-search": contactsSearch },
   })
 );

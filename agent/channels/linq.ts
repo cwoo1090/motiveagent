@@ -15,11 +15,11 @@ import { reactToMessageToolResultSchema } from "@shared/chat/reaction";
 import { settledToolResult } from "@agent/lib/settled-tool-result";
 import { accessScopeForUser } from "@shared/identity/access-scope";
 import { normalizeAuthPhoneNumber } from "@shared/identity/phone-number";
-import { prepareLinqImageArtifactDelivery } from "../lib/linq-image-artifact/delivery";
+import { prepareImageArtifactDelivery } from "../lib/image-artifact/delivery";
 import {
   extractImageArtifactMarkdownReferences,
   stripImageArtifactMarkdownReferences,
-} from "../lib/linq-image-artifact/markdown";
+} from "../lib/image-artifact/markdown";
 import { env } from "@shared/environment";
 import {
   linqCredentials,
@@ -277,7 +277,7 @@ export default linqChannel({
           return;
         }
 
-        const delivery = await prepareLinqImageArtifactDelivery(requestedText, {
+        const delivery = await prepareImageArtifactDelivery(requestedText, {
           rootSessionId: report?.workerSessionId ?? session.session.id,
           scope: scopeFromPrincipal(caller),
         });

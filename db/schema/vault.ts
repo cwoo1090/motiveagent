@@ -7,6 +7,7 @@ import {
   primaryKey,
   text,
   timestamp,
+  uuid,
 } from "drizzle-orm/pg-core";
 import { vaultItemKinds } from "@shared/vault/schema";
 import { workspaces } from "./workspaces";
@@ -99,3 +100,11 @@ export const encryptedSecretsRelations = relations(
     }),
   })
 );
+
+// A Mini App launch can submit exactly one enrollment, including a bulk import.
+export const vaultEnrollments = pgTable("vault_enrollments", {
+  id: uuid("id").primaryKey(),
+  workspaceId: text("workspace_id")
+    .notNull()
+    .references(() => workspaces.id, { onDelete: "cascade" }),
+});

@@ -1,0 +1,1 @@
+ALTER TABLE "personal_dream_scopes" ADD COLUMN "research_cases_initialized" boolean DEFAULT false NOT NULL;

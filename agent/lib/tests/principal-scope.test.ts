@@ -15,15 +15,18 @@ describe("principal scope", () => {
     ).toEqual(scope);
   });
 
-  it("rejects a workspace attribute that belongs to another user", () => {
-    const victim = accessScopeForUser("better-auth:victim");
-    expect(() =>
-      scopeFromPrincipal({
-        attributes: { workspaceId: victim.workspaceId },
-        authenticator: "authjs",
-        principalId: "better-auth:attacker",
-        principalType: "user",
-      })
-    ).toThrow("does not belong to the authenticated user");
-  });
+  it.each(["better-auth:attacker", "telegram:123"])(
+    "rejects another person's workspace for %s",
+    (principalId) => {
+      const victim = accessScopeForUser("better-auth:victim");
+      expect(() =>
+        scopeFromPrincipal({
+          attributes: { workspaceId: victim.workspaceId },
+          authenticator: "authjs",
+          principalId,
+          principalType: "user",
+        })
+      ).toThrow("does not belong to the authenticated user");
+    }
+  );
 });

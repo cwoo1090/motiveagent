@@ -54,6 +54,14 @@ export async function evaluateDynamic<TResult, TContext>(
   return evaluate(ctx);
 }
 
+export function isExecutableTool(tool: unknown): tool is ToolDefinition {
+  return (
+    tool instanceof Object &&
+    "execute" in tool &&
+    tool.execute instanceof Function
+  );
+}
+
 /**
  * Picks one tool from a resolved dynamic tool map. Eve types resolved entries
  * as `DynamicToolEntry`, so this checks the authored definition is executable.
@@ -66,12 +74,8 @@ export function dynamicTool(
     throw new Error(`Expected a dynamic tool map containing ${name}.`);
   }
   const entry = resolved[name];
-  if (!entry || !("execute" in entry) || !(entry.execute instanceof Function)) {
-    throw new Error(`Expected the ${name} tool.`);
-  }
-  // SAFETY: The entry is an authored `defineTool()` value with an executor.
-  // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- eve types resolved dynamic entries without their executor.
-  return entry as ToolDefinition;
+  if (!isExecutableTool(entry)) throw new Error(`Expected the ${name} tool.`);
+  return entry;
 }
 
 /**

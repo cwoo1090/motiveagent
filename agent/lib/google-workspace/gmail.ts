@@ -1,8 +1,7 @@
 import { createHash } from "node:crypto";
-import { gmail, type gmail_v1 } from "@googleapis/gmail";
+import type { gmail_v1 } from "@googleapis/gmail";
 import type { ToolContext } from "eve/tools";
 import { z } from "zod";
-import { withGoogleAuth } from "./client";
 
 type GmailMessage = gmail_v1.Schema$Message;
 type GmailPart = gmail_v1.Schema$MessagePart;
@@ -231,10 +230,14 @@ function safeHeader(value: string) {
   return value.replace(/[\r\n]+/gu, " ").trim();
 }
 
-function withGmail<T>(
+async function withGmail<T>(
   ctx: ToolContext,
-  execute: (client: ReturnType<typeof gmail>) => Promise<T>
+  execute: (client: gmail_v1.Gmail) => Promise<T>
 ) {
+  const [{ gmail }, { withGoogleAuth }] = await Promise.all([
+    import("@googleapis/gmail"),
+    import("./client"),
+  ]);
   return withGoogleAuth(ctx, (auth) => execute(gmail({ auth, version: "v1" })));
 }
 

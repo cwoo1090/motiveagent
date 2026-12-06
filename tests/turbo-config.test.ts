@@ -10,8 +10,21 @@ const applicationEnvironment = [
   "KERNEL_*",
   "LINQ_*",
   "LINK_*",
+  "MARKET_QUOTE_*",
+  "TELEGRAM_*",
+  "DART_API_KEY",
+  "MOTIVE_DART_RESEARCH",
+  "MOTIVE_MEMORY_DREAMING",
+  "MOTIVE_PROACTIVE_REVIEW",
+  "MOTIVE_WEBCHAT_PILOT_USER_ID",
   "STRIPE_PUBLISHABLE_KEY",
   "NODE_ENV",
+  "EXA_API_KEY",
+  "SEC_EDGAR_USER_AGENT",
+  "MOTIVE_PRICE_WATCHES",
+  "MOTIVE_IR_FEEDS",
+  "DEFAULT_GATEWAY_MODEL",
+  "OPENROUTER_API_KEY",
   "SECRET_ENCRYPTION_KEY",
   "VERCEL_*",
 ];
@@ -43,7 +56,10 @@ describe("Turbo configuration", () => {
       applicationEnvironment.length + 1
     );
     expect(turbo.tasks["build:vercel"].env).toEqual(applicationEnvironment);
-    expect(turbo.tasks["dev:app"].passThroughEnv).toEqual(runtimeEnvironment);
+    expect(turbo.tasks["dev:app"].passThroughEnv).toEqual([
+      "MOTIVE_DEV_NOTES_SNAPSHOT_ID",
+      ...runtimeEnvironment,
+    ]);
     expect(turbo.tasks["start:app"].passThroughEnv).toEqual(runtimeEnvironment);
   });
 
@@ -97,7 +113,7 @@ describe("Turbo configuration", () => {
       },
     ]);
     expect(blobSetup).toContain(
-      "vercel blob create-store open-instinct-images --access private --yes"
+      "vercel blob create-store open-instinct-private --access private --yes"
     );
     expect(blobSetup).toContain("BLOB_STORE_ID");
     expect(blobSetup).toContain("BLOB_READ_WRITE_TOKEN");

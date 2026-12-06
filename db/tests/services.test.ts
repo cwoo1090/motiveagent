@@ -1,9 +1,10 @@
-import { readFile } from "node:fs/promises";
 import { PGlite } from "@electric-sql/pglite";
 import { eq } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/pglite";
+import { migrate } from "drizzle-orm/pglite/migrator";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import * as Database from "@db";
+import { env } from "@shared/environment";
 import * as schema from "../schema";
 import {
   browserTraceDomains as browserTraceDomainsTable,
@@ -22,15 +23,8 @@ describe("database services", () => {
   it("preserves workspace ownership across application domains", async () => {
     const client = new PGlite();
     databases.push(client);
-    await applyInitialMigration(client);
-    await applyBrowserImageMigration(client);
-    await applyBrowserTraceMigration(client);
-    await applyBrowserTraceEventMigration(client);
-    await applySchemaAdoptionMigration(client);
-    await applyNativeTypesMigration(client);
-    await applyChatChannelMigration(client);
-
     const pgliteDatabase = drizzle(client, { schema });
+    await migrate(pgliteDatabase, { migrationsFolder: "db/migrations" });
     // SAFETY: PGlite implements the query-builder surface exercised by these services despite using a different Drizzle driver.
     // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- This test swaps only the driver while retaining the shared Drizzle schema and query-builder contract.
     const database = pgliteDatabase as never;
@@ -41,6 +35,7 @@ describe("database services", () => {
       browsers,
       browserTraces,
       chats,
+      chatTasks,
       secrets,
       sessions,
       settings,
@@ -51,6 +46,7 @@ describe("database services", () => {
       import("@db/services/browsers"),
       import("@db/services/browser-traces"),
       import("@db/services/chats"),
+      import("@db/services/chat-tasks"),
       import("@db/services/secrets"),
       import("@db/services/sessions"),
       import("@db/services/settings"),
@@ -60,8 +56,139 @@ describe("database services", () => {
     const alice = { userId: "alice", workspaceId: "workspace:alice" };
     const bob = { userId: "bob", workspaceId: "workspace:bob" };
 
-    await scope.ensureScope(alice);
+    const chatOwner = { userId: "user-42", workspaceId: "activity-owner" };
+    const sessionId = "activity-session";
+    await scope.ensureScope(chatOwner);
+    expect(
+      await chats.recordOwnedChatActivity(chatOwner, sessionId, "channel:eve")
+    ).toBe(false);
+    await sessions.claimSession(chatOwner, sessionId);
+    expect(
+      await chats.recordOwnedChatActivity(chatOwner, sessionId, "channel:eve")
+    ).toBe(true);
+    expect(await chats.readChat(chatOwner, sessionId)).toMatchObject({
+      title: "New chat",
+      channel: "channel:eve",
+    });
+    await chats.saveChat(chatOwner, {
+      sessionId,
+      title: "Original title",
+      usage: { inputTokens: 10, outputTokens: 2, costUsd: null },
+    });
+    expect(
+      await chats.recordOwnedChatActivity(
+        { ...chatOwner, userId: "foreign" },
+        sessionId,
+        "channel:telegram"
+      )
+    ).toBe(false);
+    expect(
+      await chats.recordOwnedChatActivity(bob, sessionId, "channel:telegram")
+    ).toBe(false);
+    expect(
+      await chats.recordOwnedChatActivity(chatOwner, sessionId, "channel:eve")
+    ).toBe(true);
+    expect(await chats.readChat(chatOwner, sessionId)).toMatchObject({
+      title: "Original title",
+      channel: "channel:eve",
+      usage: { inputTokens: 10, outputTokens: 2 },
+    });
+    expect(
+      await chats.recordOwnedChatActivity(
+        chatOwner,
+        sessionId,
+        chatTasks.chatTaskChannel
+      )
+    ).toBe(true);
+    expect(
+      await chats.recordOwnedChatActivity(chatOwner, sessionId, "channel:eve")
+    ).toBe(false);
+    expect(await chats.listChats(chatOwner)).toEqual([]);
+
+    // New users can choose their model before creating their first chat.
+    await settings.selectGatewayModel(alice, "openai/test");
     await scope.ensureScope(bob);
+
+    const { saveWorkspacePriceChart, readWorkspacePriceChart } =
+      await import("@db/services/price-charts");
+    const { candleSource } = await import("@shared/telegram-chart/contract");
+    const { computeChartStudies } =
+      await import("@shared/telegram-chart/studies");
+    const at = "2026-11-23T15:30:00+09:00";
+    const candles = [
+      {
+        at: "2026-11-20T15:30:00+09:00",
+        open: 179000,
+        high: 179600,
+        low: 178000,
+        close: 179400,
+        volume: 20000000,
+      },
+      {
+        at,
+        open: 174000,
+        high: 181100,
+        low: 171500,
+        close: 180600,
+        volume: 32854204,
+      },
+    ];
+    const { studies } = computeChartStudies(candles, at, [
+      { type: "sma", period: 2 },
+    ]);
+    const chartId = await saveWorkspacePriceChart(alice, {
+      symbol: "005930",
+      name: "삼성전자",
+      interval: "1d",
+      unit: "KRW",
+      timeZone: "Asia/Seoul",
+      period: { kind: "latest", count: 1 },
+      from: null,
+      through: null,
+      complete: true,
+      visibleFrom: at,
+      movingAverages: [],
+      referencePrice: 175000,
+      source: candleSource,
+      candles,
+      studies,
+    });
+    await expect(
+      readWorkspacePriceChart(alice, chartId)
+    ).resolves.toMatchObject({
+      symbol: "005930",
+      referencePrice: 175000,
+      showVolume: false,
+      studies: [
+        {
+          type: "sma",
+          parameters: { period: 2 },
+          series: [{ points: [[0, 180000]] }],
+        },
+      ],
+    });
+    // Initial v1 JSON predates both the volume toggle and technical studies.
+    await client.query(
+      "UPDATE price_charts SET snapshot = snapshot - 'showVolume' - 'studies' WHERE id = $1",
+      [chartId]
+    );
+    await expect(
+      readWorkspacePriceChart(alice, chartId)
+    ).resolves.toMatchObject({
+      movingAverages: [],
+      showVolume: true,
+      studies: [],
+    });
+    await expect(readWorkspacePriceChart(bob, chartId)).resolves.toBeNull();
+    await expect(
+      readWorkspacePriceChart({ ...alice, userId: bob.userId }, chartId)
+    ).resolves.toBeNull();
+    await expect(
+      readWorkspacePriceChart(
+        { ...alice, workspaceId: bob.workspaceId },
+        chartId
+      )
+    ).resolves.toBeNull();
 
     const imageInput = {
       browserSessionId: "browser-alice",
@@ -93,7 +220,7 @@ describe("database services", () => {
         filename: "product.png",
         mediaType: "image/png",
         sourceKind: "viewport",
-        storagePathname: `${firstReservation.reservation.storagePathname}/content-hash`,
+        storagePathname: `/tmp/openinstinct-artifact-${firstReservation.reservation.id}-content-hash`,
       }
     );
     const image = finalized.image;
@@ -112,7 +239,7 @@ describe("database services", () => {
           filename: "losing.png",
           mediaType: "image/png",
           sourceKind: "viewport",
-          storagePathname: `${firstReservation.reservation.storagePathname}/losing-content-hash`,
+          storagePathname: `/tmp/openinstinct-artifact-${firstReservation.reservation.id}-losing-content-hash`,
         }
       )
     ).resolves.toEqual(finalized);
@@ -138,6 +265,60 @@ describe("database services", () => {
     ).rejects.toThrow("idempotency key is already in use");
 
     await sessions.claimSession(alice, "session-alice");
+    const taskInput = {
+      chatSessionId: "session-alice",
+      originMessageId: "original:user",
+      originText: "Investigate the market",
+      revision: 1,
+      title: "Market investigation",
+    };
+    const task = await chatTasks.createChatTask(alice, taskInput);
+    expect(await chatTasks.createChatTask(alice, taskInput)).toEqual(task);
+    expect(await chatTasks.listChatTasks(bob, "session-alice")).toEqual([]);
+    expect(await chatTasks.cancelChatTask(bob, task.id)).toBeUndefined();
+    expect(
+      await chatTasks.reviseChatTask(bob, "session-alice", task.id, 2)
+    ).toBeUndefined();
+    expect(
+      await chatTasks.reviseChatTask(alice, "session-alice", task.id, 2)
+    ).toMatchObject({ id: task.id, revision: 2 });
+    await chatTasks.finishChatTask(task.id, 1, "completed", "Outdated result");
+    expect(await chatTasks.listChatTasks(alice, "session-alice")).toMatchObject(
+      [{ status: "running", result: null }]
+    );
+    await chatTasks.finishChatTask(
+      task.id,
+      2,
+      "completed",
+      "Updated result",
+      "Check margins next?"
+    );
+    expect(await chatTasks.listChatTasks(alice, "session-alice")).toMatchObject(
+      [
+        {
+          id: task.id,
+          originMessageId: taskInput.originMessageId,
+          status: "completed",
+          result: "Updated result",
+          followUp: "Check margins next?",
+        },
+      ]
+    );
+    const recentTasks = await chatTasks.recentChatTaskContext(
+      alice,
+      "session-alice"
+    );
+    expect(recentTasks).toMatchObject([
+      {
+        taskId: task.id,
+        result: "Updated result",
+        followUp: "Check margins next?",
+      },
+    ]);
+    expect(recentTasks[0]?.finishedAt).toBeInstanceOf(Date);
+    expect(await chatTasks.recentChatTaskContext(bob, "session-alice")).toEqual(
+      []
+    );
 
     expect(await sessions.isSessionOwned(alice, "session-alice")).toBe(true);
     expect(await sessions.isSessionOwned(bob, "session-alice")).toBe(false);
@@ -149,11 +330,20 @@ describe("database services", () => {
     expect(await sessions.isSessionOwned(alice, "session-alice")).toBe(true);
     expect(await sessions.isSessionOwned(bob, "session-alice")).toBe(false);
 
-    await chats.saveChat(alice, {
+    await Promise.all([
+      chats.saveChat(alice, {
+        channel: "http",
+        sessionId: "session-alice",
+        usage: { costUsd: 0.25, inputTokens: 10, outputTokens: 4 },
+      }),
+      chats.saveChat(alice, {
+        sessionId: "session-alice",
+        title: "Initial title",
+      }),
+    ]);
+    expect(await chats.readChat(alice, "session-alice")).toMatchObject({
       channel: "http",
-      sessionId: "session-alice",
       title: "Initial title",
-      usage: { costUsd: 0.25, inputTokens: 10, outputTokens: 4 },
     });
     await chats.saveChat(alice, {
       sessionId: "session-alice",
@@ -177,7 +367,54 @@ describe("database services", () => {
     expect(indexedChats).toHaveLength(2);
     expect(
       indexedChats.find((chat) => chat.sessionId === "session-alice")
-    ).toEqual(aliceChat);
+    ).toEqual({
+      ...aliceChat,
+      usage: { inputTokens: 10, outputTokens: 4, costUsd: null },
+    });
+    await sessions.claimSession(alice, "private-task-session");
+    await chatTasks.setChatTaskSession(task.id, "private-task-session");
+    const workerChat = {
+      channel: chatTasks.chatTaskChannel,
+      sessionId: "private-task-session",
+      usage: { inputTokens: 31, outputTokens: 4, costUsd: 0.125 },
+    };
+    await chats.recordSessionUsage(
+      alice,
+      workerChat.sessionId,
+      workerChat.channel,
+      workerChat.usage
+    );
+    await chats.saveChat(alice, {
+      ...workerChat,
+      usage: { inputTokens: 9, outputTokens: 2, costUsd: 0.01 },
+    });
+    await chats.recordSessionUsage(
+      alice,
+      workerChat.sessionId,
+      workerChat.channel,
+      workerChat.usage
+    );
+    await chats.saveChat(alice, {
+      sessionId: workerChat.sessionId,
+      title: "Client write to a private worker",
+      usage: { inputTokens: 99, outputTokens: 99, costUsd: 5 },
+    });
+    expect(await chats.readChat(alice, workerChat.sessionId)).toBeUndefined();
+    const withWorker = await chats.listChats(alice);
+    expect(withWorker.map((chat) => chat.sessionId)).not.toContain(
+      workerChat.sessionId
+    );
+    expect(
+      withWorker.find((chat) => chat.sessionId === taskInput.chatSessionId)
+        ?.usage
+    ).toEqual({
+      inputTokens: 41,
+      outputTokens: 8,
+      costUsd: 0.375,
+    });
+    expect(
+      await chatTasks.listChatTasks(alice, taskInput.chatSessionId)
+    ).toMatchObject([{ workerUsage: workerChat.usage }]);
     expect(
       indexedChats.find((chat) => chat.sessionId === "session-imessage")
     ).toMatchObject({ channel: "channel:linq", title: "New chat" });
@@ -198,6 +435,15 @@ describe("database services", () => {
       sessionId: "browser-alice",
       workerSessionId: "worker-alice",
     });
+    expect(await browsers.listHandoffBrowsers(alice, ["worker-alice"])).toEqual(
+      [{ sessionId: "browser-alice" }]
+    );
+    expect(await browsers.listHandoffBrowsers(alice, ["other-worker"])).toEqual(
+      []
+    );
+    expect(await browsers.listHandoffBrowsers(bob, ["worker-alice"])).toEqual(
+      []
+    );
     expect(
       await browsers.readBrowserSession(alice, "browser-alice")
     ).toMatchObject({ workerSessionId: "worker-alice" });
@@ -292,9 +538,9 @@ describe("database services", () => {
     });
     expect((await browserTraces.listBrowserTraces(bob)).traces).toEqual([]);
 
-    await vault.saveVaultItem(alice, {
+    const login = {
       account: "alice@example.com",
-      kind: "login",
+      kind: "login" as const,
       label: "Alice",
       secret: serializeLoginVaultPayload({
         authentication: { password: "correct horse", type: "password" },
@@ -303,7 +549,12 @@ describe("database services", () => {
         origin: "https://example.com",
         version: 2,
       }),
-    });
+    };
+    const enrollmentId = "58687cde-382b-40aa-b8dd-be8315da3770";
+    await Promise.all([
+      vault.saveVaultItems(alice, [login], enrollmentId),
+      vault.saveVaultItems(alice, [login], enrollmentId),
+    ]);
     const [aliceVaultItem] = await vault.listVaultItems(alice);
     expect(aliceVaultItem).toMatchObject({
       label: "Alice",
@@ -317,12 +568,20 @@ describe("database services", () => {
     ).toBe(false);
 
     const sharedSecretId = "00000000-0000-4000-8000-000000000099";
-    await secrets.writeEncryptedSecret(
-      alice,
-      sharedSecretId,
-      "ciphertext-alice"
-    );
-    await secrets.writeEncryptedSecret(bob, sharedSecretId, "ciphertext-bob");
+    await pgliteDatabase.insert(schema.encryptedSecrets).values([
+      {
+        workspaceId: alice.workspaceId,
+        namespace: "vault",
+        id: sharedSecretId,
+        encryptedValue: "ciphertext-alice",
+      },
+      {
+        workspaceId: bob.workspaceId,
+        namespace: "vault",
+        id: sharedSecretId,
+        encryptedValue: "ciphertext-bob",
+      },
+    ]);
     expect(await secrets.readEncryptedSecret(alice, sharedSecretId)).toBe(
       "ciphertext-alice"
     );
@@ -337,92 +596,7 @@ describe("database services", () => {
       "ciphertext-bob"
     );
 
-    await settings.selectGatewayModel(alice, "openai/test");
     expect(await settings.getGatewayModel(alice)).toBe("openai/test");
-    expect(await settings.getGatewayModel(bob)).toBe("openai/gpt-6.1-sol-fast");
+    expect(await settings.getGatewayModel(bob)).toBe(env.DEFAULT_GATEWAY_MODEL);
   }, 15_000);
 });
-
-async function applyInitialMigration(database: PGlite) {
-  const migration = await readFile(
-    new URL("../migrations/0000_fluffy_the_spike.sql", import.meta.url),
-    "utf8"
-  );
-  /* oxlint-disable eslint/no-await-in-loop -- SQL migration statements must execute in file order. */
-  for (const statement of migration.split("--> statement-breakpoint")) {
-    if (statement.trim()) await database.exec(statement);
-  }
-  /* oxlint-enable eslint/no-await-in-loop */
-}
-
-async function applyBrowserImageMigration(database: PGlite) {
-  const migration = await readFile(
-    new URL("../migrations/0003_unusual_fabian_cortez.sql", import.meta.url),
-    "utf8"
-  );
-  /* oxlint-disable eslint/no-await-in-loop -- SQL migration statements must execute in file order. */
-  for (const statement of migration.split("--> statement-breakpoint")) {
-    if (statement.trim()) await database.exec(statement);
-  }
-  /* oxlint-enable eslint/no-await-in-loop */
-}
-
-async function applyBrowserTraceMigration(database: PGlite) {
-  const migration = await readFile(
-    new URL("../migrations/0004_kind_manta.sql", import.meta.url),
-    "utf8"
-  );
-  /* oxlint-disable eslint/no-await-in-loop -- SQL migration statements must execute in file order. */
-  for (const statement of migration.split("--> statement-breakpoint")) {
-    if (statement.trim()) await database.exec(statement);
-  }
-  /* oxlint-enable eslint/no-await-in-loop */
-}
-
-async function applyBrowserTraceEventMigration(database: PGlite) {
-  const migration = await readFile(
-    new URL("../migrations/0005_brave_kang.sql", import.meta.url),
-    "utf8"
-  );
-  /* oxlint-disable eslint/no-await-in-loop -- SQL migration statements must execute in file order. */
-  for (const statement of migration.split("--> statement-breakpoint")) {
-    if (statement.trim()) await database.exec(statement);
-  }
-  /* oxlint-enable eslint/no-await-in-loop */
-}
-
-async function applySchemaAdoptionMigration(database: PGlite) {
-  const migration = await readFile(
-    new URL("../migrations/0006_illegal_tattoo.sql", import.meta.url),
-    "utf8"
-  );
-  /* oxlint-disable eslint/no-await-in-loop -- SQL migration statements must execute in file order. */
-  for (const statement of migration.split("--> statement-breakpoint")) {
-    if (statement.trim()) await database.exec(statement);
-  }
-  /* oxlint-enable eslint/no-await-in-loop */
-}
-
-async function applyNativeTypesMigration(database: PGlite) {
-  const migration = await readFile(
-    new URL("../migrations/0008_black_sandman.sql", import.meta.url),
-    "utf8"
-  );
-  /* oxlint-disable eslint/no-await-in-loop -- SQL migration statements must execute in file order. */
-  for (const statement of migration.split("--> statement-breakpoint")) {
-    if (statement.trim()) await database.exec(statement);
-  }
-  /* oxlint-enable eslint/no-await-in-loop */
-}
-
-async function applyChatChannelMigration(database: PGlite) {
-  const migration = await readFile(
-    new URL("../migrations/0011_faulty_unicorn.sql", import.meta.url),
-    "utf8"
-  );
-  /* oxlint-disable eslint/no-await-in-loop -- SQL migration statements must execute in file order. */
-  for (const statement of migration.split("--> statement-breakpoint")) {
-    if (statement.trim()) await database.exec(statement);
-  }
-  /* oxlint-enable eslint/no-await-in-loop */
-}

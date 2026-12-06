@@ -43,6 +43,28 @@ pnpm eval:agent --tag safety
 pnpm eval:agent --tag routing
 ```
 
+To check Motive's WebChat answers to the Costco and P&G evidence questions
+with its Hydrogen model, run:
+
+```sh
+pnpm eval:agent --hydrogen --tag research-evidence
+```
+
+This selects Hydrogen for the benchmark user in the disposable database.
+The agent and the TypeSafe Jev 1.13 judge both use `OPENROUTER_API_KEY`.
+Each question includes its source excerpts, so these cases measure
+interpretation and delivery of the answer.
+
+To test chart selection and the evidence in the delivered chart, run the chart suite:
+
+```sh
+pnpm eval:agent --hydrogen --chart
+```
+
+The real WebChat agent and the model run against a disposable database. The
+suite supplies fictional Samsung daily bars through a process-local market
+provider fixture.
+
 Produce JUnit output for CI:
 
 ```sh
@@ -51,7 +73,7 @@ pnpm eval:ci
 
 The agent command loads `.env.local`, starts an isolated Docker Compose
 PostgreSQL service, runs migrations, executes the suite, and then stops the
-service. It requires `AI_GATEWAY_API_KEY` or `VERCEL_OIDC_TOKEN`; the behavior
+service. Its default model and judge use `AI_GATEWAY_API_KEY` or `VERCEL_OIDC_TOKEN`; the behavior
 suite forces an unusable Kernel placeholder because browser work belongs in the
 separate benchmark. Its Kernel and application callback origins are pinned to an
 unreachable loopback address so worker-routing evals cannot reach the external

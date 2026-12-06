@@ -15,7 +15,8 @@ export const scheduledRunOutcomeSchema = z.discriminatedUnion("kind", [
     details: z.string().trim().min(1).max(8_000).optional(),
     expiresAt: z.iso.datetime({ offset: true }).optional(),
     kind: z.literal("result"),
-    summary: z.string().trim().min(1).max(4_000),
+    summary: z.string().trim().min(1),
+    telegramLayout: z.literal("markdown-bubbles").optional(),
     urgency: z.enum(["normal", "time_sensitive"]),
   }),
   z.strictObject({

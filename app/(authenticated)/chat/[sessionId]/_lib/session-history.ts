@@ -9,6 +9,7 @@ export interface SessionHistoryPage {
   /** The next line to read after this page. */
   readonly endIndex: number;
   readonly events: readonly SessionStreamEvent[];
+  readonly receivedAt?: ReadonlyMap<string, string>;
   /** Recorded child relationships survive trimming the visible transcript. */
   readonly childOpenings: readonly Extract<
     SessionStreamEvent,

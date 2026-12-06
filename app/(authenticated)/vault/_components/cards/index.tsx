@@ -8,7 +8,7 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@web/components/ui/dialog";
-import { CardForm } from "./form";
+import { CardForm } from "@web/components/vault/card";
 import {
   useVaultSection,
   VaultItemBrowser,

@@ -1,3 +1,6 @@
+import { dialogReview } from "../lib/dialog/review";
+import { checkBrowserDialog } from "../lib/dialog/repetition";
+import { withBrowserLoopSessionLock } from "../lib/semantic-loop";
 import { defineTool } from "eve/tools";
 import { z } from "zod";
 import { requireOwnedBrowserSession } from "@agent/subagents/browser-agent/lib/owned-browser";
@@ -13,6 +16,7 @@ import { vaultAutofillProvider } from "../lib/autofill/provider";
 import { materializeAutofillClaims } from "../lib/autofill/service";
 
 const inputSchema = z.object({
+  dialog_review: dialogReview.optional(),
   browserSessionId: z.string().trim().min(1).max(500),
   candidateId: z.string().trim().min(1).max(500),
 });
@@ -87,13 +91,26 @@ export default defineTool({
       },
       vaultAutofillProvider
     );
-    const result = await fillWithKernelNativeAutofill({
-      browserSessionId: input.browserSessionId,
-      claims,
-      expectedOrigin: origin,
-      kind: item.kind,
-      signal: context.abortSignal,
-    });
+    const kind = item.kind;
+    const result = await withBrowserLoopSessionLock(
+      input.browserSessionId,
+      async () => {
+        await checkBrowserDialog(
+          input.browserSessionId,
+          context.session.turn.id,
+          context.abortSignal,
+          undefined,
+          input.dialog_review
+        );
+        return fillWithKernelNativeAutofill({
+          browserSessionId: input.browserSessionId,
+          claims,
+          expectedOrigin: origin,
+          kind,
+          signal: context.abortSignal,
+        });
+      }
+    );
 
     return {
       filledClaims: result.filledClaims,

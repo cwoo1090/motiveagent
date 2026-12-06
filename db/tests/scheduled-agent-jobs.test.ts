@@ -1,10 +1,8 @@
-/* oxlint-disable eslint/no-await-in-loop -- Migrations and their statements must be applied in order. */
-import { readFile } from "node:fs/promises";
+import { migrate } from "drizzle-orm/pglite/migrator";
 import { PGlite } from "@electric-sql/pglite";
 import type { Interaction } from "eve/events";
 import { drizzle } from "drizzle-orm/pglite";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import * as Database from "@db";
 import * as schema from "../schema";
 
 const databases: PGlite[] = [];
@@ -16,28 +14,90 @@ afterEach(async () => {
 });
 
 describe("scheduled agent jobs", () => {
+  it("cancels queued runs and prevents retry after cancellation while normal one-time runs still dispatch", async () => {
+    const client = new PGlite();
+    databases.push(client);
+    const database = drizzle(client, { schema });
+    await migrate(database, { migrationsFolder: "db/migrations" });
+    const Database = await import("@db");
+    // SAFETY: The same Drizzle query builder runs against isolated PGlite.
+    // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- Only the database driver changes.
+    vi.spyOn(Database, "db", "get").mockReturnValue(database as never);
+    const { ensureScope } = await import("@db/services/scope");
+    const jobs = await import("@db/services/scheduled-agent-jobs");
+    const owner = { userId: "alice", workspaceId: "workspace:alice" };
+    await ensureScope(owner);
+    const conversation = {
+      conversationChannel: "linq",
+      conversationId: "linq:cancel-watch",
+    } as const;
+    const start = new Date("2026-09-01T12:00:00Z");
+    const dueAt = new Date("2026-09-01T13:00:00Z");
+    const create = (prompt: string) =>
+      jobs.createScheduledAgentJob(
+        owner,
+        {
+          ...conversation,
+          missedRunPolicy: "run_latest",
+          prompt,
+          timing: { kind: "once", at: dueAt.toISOString() },
+        },
+        start
+      );
+    const kept = await create("Keep my scheduled reminder.");
+    const queued = await create("Cancel my queued reminder.");
+    const retry = await create("Cancel before retrying.");
+    await jobs.materializeDueScheduledAgentRuns({ limit: 25, now: dueAt });
+    await jobs.updateScheduledAgentJob(
+      owner,
+      conversation,
+      queued.id,
+      { status: "deleted" },
+      dueAt
+    );
+    const claims = await jobs.claimReadyScheduledAgentRuns({
+      leaseForMs: 30_000,
+      limit: 25,
+      now: dueAt,
+    });
+    expect(claims.map(({ job }) => job.id)).toEqual(
+      expect.arrayContaining([kept.id, retry.id])
+    );
+    expect(claims).toHaveLength(2);
+    const claimed = claims.find(({ job }) => job.id === retry.id);
+    if (!claimed?.run.leaseToken)
+      throw new Error("Expected the scheduled run lease.");
+    await jobs.updateScheduledAgentJob(
+      owner,
+      conversation,
+      retry.id,
+      { status: "deleted" },
+      dueAt
+    );
+    await expect(
+      jobs.releaseScheduledAgentRun(
+        claimed.run.id,
+        claimed.run.leaseToken,
+        "Dispatch failed.",
+        dueAt
+      )
+    ).resolves.toBe("completed");
+    const runs = await database.select().from(schema.scheduledAgentRuns);
+    for (const id of [queued.id, retry.id]) {
+      expect(runs.find(({ jobId }) => jobId === id)).toMatchObject({
+        status: "completed",
+        reportStatus: "not_needed",
+        retryAt: null,
+      });
+    }
+  }, 15_000);
+
   it("materializes one occurrence, leases its worker, and persists reporting", async () => {
     const client = new PGlite();
     databases.push(client);
-    for (const migration of [
-      "0000_fluffy_the_spike.sql",
-      "0001_better-auth.sql",
-      "0002_heavy_celestials.sql",
-      "0003_unusual_fabian_cortez.sql",
-      "0004_kind_manta.sql",
-      "0005_brave_kang.sql",
-      "0006_illegal_tattoo.sql",
-      "0007_known_fenris.sql",
-      "0008_black_sandman.sql",
-      "0009_cold_power_man.sql",
-      "0010_rapid_cerise.sql",
-      "0011_faulty_unicorn.sql",
-      "0012_harsh_domino.sql",
-    ]) {
-      await applyMigration(client, migration);
-    }
-
     const pgliteDatabase = drizzle(client, { schema });
+    await migrate(pgliteDatabase, { migrationsFolder: "db/migrations" });
+    const Database = await import("@db");
     // SAFETY: PGlite implements the query-builder surface exercised by this service while retaining the shared Drizzle schema.
     // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- The focused test swaps only the database driver.
     vi.spyOn(Database, "db", "get").mockReturnValue(pgliteDatabase as never);
@@ -58,6 +118,79 @@ describe("scheduled agent jobs", () => {
     await scope.ensureScope(bob);
 
     const now = new Date("2026-09-01T12:00:00.000Z");
+    // Create future jobs so this test's earlier materialization and lease
+    // assertions still exercise only their intended due occurrences.
+    const telegramAlice = {
+      userId: "telegram:123",
+      workspaceId: "personal:alice",
+    };
+    const telegramBob = { userId: "telegram:456", workspaceId: "personal:bob" };
+    const telegramJob = {
+      conversationChannel: "telegram" as const,
+      conversationId: "123",
+      missedRunPolicy: "run_latest" as const,
+      prompt: "Review Alice's watchlist.",
+      timing: { kind: "once" as const, at: "2027-03-13T04:00:00.000Z" },
+    };
+    await scope.ensureScope(telegramAlice);
+    await scope.ensureScope(telegramBob);
+    const firstJob = await jobs.createScheduledAgentJob(
+      telegramAlice,
+      telegramJob,
+      now
+    );
+    await jobs.createScheduledAgentJob(
+      telegramBob,
+      { ...telegramJob, conversationId: "456" },
+      now
+    );
+    await expect(
+      jobs.createScheduledAgentJob(telegramBob, telegramJob, now)
+    ).rejects.toThrow(/Failed query/u);
+    expect(await jobs.listScheduledAgentJobs(telegramBob, telegramJob)).toEqual(
+      []
+    );
+    expect(
+      await jobs.updateScheduledAgentJob(
+        telegramBob,
+        telegramJob,
+        firstJob.id,
+        { status: "paused" },
+        now
+      )
+    ).toBeUndefined();
+    const topicSchedule = {
+      ...telegramJob,
+      telegramTopicId: 123,
+      telegramOriginSessionId: "session-a",
+      replyAnchorMessageId: "700",
+    };
+    const topicJob = await jobs.createScheduledAgentJob(
+      telegramAlice,
+      topicSchedule,
+      now
+    );
+    expect(
+      await jobs.listScheduledAgentJobs(telegramAlice, topicSchedule)
+    ).toMatchObject([{ id: topicJob.id, telegramTopicId: 123 }]);
+    expect(
+      await jobs.listScheduledAgentJobs(telegramAlice, {
+        ...topicSchedule,
+        telegramOriginSessionId: "different-session",
+      })
+    ).toMatchObject([{ id: topicJob.id }]);
+    expect(
+      await jobs.listScheduledAgentJobs(telegramAlice, {
+        ...topicSchedule,
+        telegramTopicId: 987,
+      })
+    ).toEqual([]);
+    expect(
+      await jobs.listScheduledAgentJobs(telegramAlice, {
+        ...telegramJob,
+        telegramOriginSessionId: "root",
+      })
+    ).toMatchObject([{ id: firstJob.id }]);
     const created = await jobs.createScheduledAgentJob(
       alice,
       {
@@ -372,11 +505,27 @@ describe("scheduled agent jobs", () => {
         new Date("2026-09-01T13:04:00.000Z")
       )
     ).toEqual([]);
-    await jobs.finalizeScheduledReport(
+    await jobs.beginTelegramReportPart(claim.run.id, currentReportLease, 0);
+    await expect(
+      jobs.beginTelegramReportPart(claim.run.id, currentReportLease, 0)
+    ).rejects.toThrow(/lease/u);
+    await jobs.confirmTelegramReportPart(claim.run.id, currentReportLease, 1);
+    await jobs.beginTelegramReportPart(claim.run.id, currentReportLease, 1);
+    await jobs.releaseScheduledReport(
       claim.run.id,
       currentReportLease,
-      "delivered"
+      "Telegram rejected the second part."
     );
+    const resumedReport = await jobs.claimScheduledReport(claim.run.id);
+    expect(resumedReport?.run).toMatchObject({
+      telegramReportPartsSent: 1,
+      telegramReportPartInFlight: false,
+    });
+    const resumeLease = resumedReport?.run.reportLeaseToken;
+    if (!resumeLease) throw new Error("Missing report retry lease.");
+    await jobs.beginTelegramReportPart(claim.run.id, resumeLease, 1);
+    await jobs.confirmTelegramReportPart(claim.run.id, resumeLease, 2);
+    await jobs.finalizeScheduledReport(claim.run.id, resumeLease, "delivered");
     expect(await jobs.listRecoverableScheduledReports(dueAt)).toEqual([]);
 
     expect(
@@ -431,6 +580,7 @@ describe("scheduled agent jobs", () => {
       run: { scheduledFor: new Date("2026-09-08T13:00:00.000Z") },
     });
     let retryAt = recoveredAt;
+    /* oxlint-disable eslint/no-await-in-loop -- Each new lease follows release of the previous attempt. */
     for (let attempt = 1; attempt <= 3; attempt += 1) {
       if (!latestClaim?.run.leaseToken) {
         throw new Error("Expected a leased run.");
@@ -449,6 +599,7 @@ describe("scheduled agent jobs", () => {
       });
     }
 
+    /* oxlint-enable eslint/no-await-in-loop */
     expect(await jobs.listScheduledAgentJobs(bob, bobConversation)).toEqual([
       expect.objectContaining({ lastError: "Source unavailable." }),
     ]);
@@ -518,13 +669,3 @@ describe("scheduled agent jobs", () => {
     });
   }, 20_000);
 });
-
-async function applyMigration(database: PGlite, filename: string) {
-  const source = await readFile(
-    new URL(`../migrations/${filename}`, import.meta.url),
-    "utf8"
-  );
-  for (const statement of source.split("--> statement-breakpoint")) {
-    if (statement.trim()) await database.exec(statement);
-  }
-}

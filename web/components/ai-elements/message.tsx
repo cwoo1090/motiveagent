@@ -26,7 +26,7 @@ import {
   useMemo,
   useState,
 } from "react";
-import { Streamdown, type Components } from "streamdown";
+import { defaultRemarkPlugins, Streamdown, type Components } from "streamdown";
 import { z } from "zod";
 import { isBrowserImageArtifactUrl } from "@shared/browser/artifact";
 
@@ -321,8 +321,24 @@ export const MessageBranchPage = ({
 
 export type MessageResponseProps = ComponentProps<typeof Streamdown>;
 
-const streamdownPlugins = { cjk, code, math, mermaid };
+const strikethroughOptions = { singleTilde: false };
+const messageCjk: typeof cjk = {
+  ...cjk,
+  // The CJK plugin registers its strikethrough parser after autolink handling.
+  remarkPluginsAfter: cjk.remarkPluginsAfter.map((plugin, index) =>
+    plugin instanceof Function && index === cjk.remarkPluginsAfter.length - 1
+      ? [plugin, strikethroughOptions]
+      : plugin
+  ),
+};
+const streamdownPlugins = { cjk: messageCjk, code, math, mermaid };
 const streamdownComponents: Components = { img: ArtifactMessageImage };
+const messageRemarkPlugins: NonNullable<MessageResponseProps["remarkPlugins"]> =
+  Object.entries(defaultRemarkPlugins).map(([name, plugin]) =>
+    name === "gfm" && Array.isArray(plugin)
+      ? [plugin[0], strikethroughOptions]
+      : plugin
+  );
 
 export function ArtifactMessageImage({
   alt,
@@ -387,7 +403,7 @@ export const MessageResponse = ({
 }: MessageResponseProps) => (
   <Streamdown
     className={cn(
-      "size-full [&>*:first-child]:mt-0 [&>*:last-child]:mb-0",
+      "size-full [&>*:first-child]:mt-0 [&>*:last-child]:mb-0 [&_blockquote[data-streamdown]]:ms-2 [&_:is(ul,ol)[data-streamdown]]:list-outside [&_:is(ul,ol)[data-streamdown]]:ps-5",
       className
     )}
     components={streamdownComponents}
@@ -395,6 +411,7 @@ export const MessageResponse = ({
     linkSafety={streamdownLinkSafety}
     mode={mode ?? (isAnimating ? "streaming" : "static")}
     plugins={streamdownPlugins}
+    remarkPlugins={messageRemarkPlugins}
     {...props}
   />
 );

@@ -1,12 +1,23 @@
 import { gateway } from "ai";
+import { TRPCError } from "@trpc/server";
 import { revokeToken, startAuthorization } from "@vercel/connect";
 import { z } from "zod";
 import { listBrowserTraces } from "@db/services/browser-traces";
 import { saveChat } from "@db/services/chats";
+import { cancelChatTask, listChatTasks } from "@db/services/chat-tasks";
+import { listChatFindings } from "@db/services/chat-findings";
+import { runtimePersonalNoteNamespace } from "@shared/personal-memory/namespace";
+import { stopChatTaskWorker } from "@shared/environment/internal-agent-request";
 import { replaceUserProfile } from "@db/services/user-profile";
 import { selectGatewayModel } from "@db/services/settings";
-import { deleteVaultItem, saveVaultItem } from "@db/services/vault";
+import { readWebChatPilot, setWebChatPilot } from "@db/services/webchat-pilot";
+import {
+  deleteVaultItem,
+  saveVaultItem,
+  saveVaultItems,
+} from "@db/services/vault";
 import type { AccessScope } from "@shared/identity/access-scope";
+import { openRouterHydrogen } from "@shared/chat/models";
 import { saveChatSchema } from "@shared/chat/schema";
 import { env } from "@shared/environment";
 import {
@@ -22,8 +33,27 @@ import { createTRPCRouter, protectedProcedure } from "./init";
 
 export const appRouter = createTRPCRouter({
   chats: {
+    findings: protectedProcedure
+      .input(z.strictObject({ sessionId: z.string().min(1).max(255) }))
+      .query(({ ctx, input }) =>
+        listChatFindings(
+          runtimePersonalNoteNamespace(),
+          ctx.scope,
+          input.sessionId
+        )
+      ),
+    tasks: protectedProcedure
+      .input(z.object({ sessionId: z.string().min(1).max(255) }))
+      .query(({ ctx, input }) => listChatTasks(ctx.scope, input.sessionId)),
+    cancelTask: protectedProcedure
+      .input(z.object({ taskId: z.uuid() }))
+      .mutation(async ({ ctx, input }) => {
+        const taskId = await cancelChatTask(ctx.scope, input.taskId);
+        if (!taskId) return;
+        await stopChatTaskWorker(taskId);
+      }),
     save: protectedProcedure
-      .input(saveChatSchema)
+      .input(saveChatSchema.omit({ usage: true }))
       .mutation(({ ctx, input }) => saveChat(ctx.scope, input)),
   },
   googleWorkspace: {
@@ -48,6 +78,20 @@ export const appRouter = createTRPCRouter({
       }),
   },
   settings: {
+    webChatPilot: protectedProcedure.query(({ ctx }) =>
+      readWebChatPilot(runtimePersonalNoteNamespace(), ctx.scope)
+    ),
+    setWebChatPilot: protectedProcedure
+      .input(z.strictObject({ enabled: z.boolean() }))
+      .mutation(async ({ ctx, input }) => {
+        const state = await setWebChatPilot(
+          runtimePersonalNoteNamespace(),
+          ctx.scope,
+          input.enabled
+        );
+        if (!state.available) throw new TRPCError({ code: "FORBIDDEN" });
+        return state;
+      }),
     selectModel: protectedProcedure
       .input(z.object({ modelId: z.string().trim().min(1).max(300) }))
       .mutation(({ ctx, input }) =>
@@ -73,11 +117,7 @@ export const appRouter = createTRPCRouter({
       .mutation(({ ctx, input }) => saveVaultItem(ctx.scope, input)),
     import: protectedProcedure
       .input(vaultImportItemsSchema)
-      .mutation(async ({ ctx, input }) => {
-        /* oxlint-disable eslint/no-await-in-loop -- Import preserves source order and avoids concurrent writes to the same vault scope. */
-        for (const item of input) await saveVaultItem(ctx.scope, item);
-        /* oxlint-enable eslint/no-await-in-loop */
-      }),
+      .mutation(({ ctx, input }) => saveVaultItems(ctx.scope, input)),
     remove: protectedProcedure
       .input(z.object({ id: z.string().min(1) }))
       .mutation(({ ctx, input }) => deleteVaultItem(ctx.scope, input.id)),
@@ -102,7 +142,28 @@ async function startGoogleWorkspaceAuthorization(
 }
 
 async function readModelCatalog() {
-  const { models } = await gateway.getAvailableModels();
+  const available = gateway.getAvailableModels();
+  // Direct OpenRouter models remain selectable when the gateway is unavailable.
+  const { models } = env.OPENROUTER_API_KEY
+    ? await available.catch(() => ({ models: [] }))
+    : await available;
+  const catalog = models
+    .filter((model) => model.modelType === "language")
+    .map((model) => ({
+      id: model.id,
+      name: model.name,
+      ownedBy: model.specification.provider,
+      pricing: model.pricing
+        ? {
+            input: perMillion(model.pricing.input),
+            output: perMillion(model.pricing.output),
+          }
+        : undefined,
+    }));
+  if (env.OPENROUTER_API_KEY) {
+    const { id, name, ownedBy } = openRouterHydrogen;
+    catalog.unshift({ id, name, ownedBy, pricing: undefined });
+  }
 
   return z
     .array(
@@ -118,21 +179,7 @@ async function readModelCatalog() {
           .optional(),
       })
     )
-    .parse(
-      models
-        .filter((model) => model.modelType === "language")
-        .map((model) => ({
-          id: model.id,
-          name: model.name,
-          ownedBy: model.specification.provider,
-          pricing: model.pricing
-            ? {
-                input: perMillion(model.pricing.input),
-                output: perMillion(model.pricing.output),
-              }
-            : undefined,
-        }))
-    );
+    .parse(catalog);
 }
 
 function perMillion(value: string) {

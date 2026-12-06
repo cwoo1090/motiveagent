@@ -1,3 +1,6 @@
+import { dialogReview } from "../lib/dialog/review";
+import { checkBrowserDialog } from "../lib/dialog/repetition";
+import { withBrowserLoopSessionLock } from "../lib/semantic-loop";
 import { defineTool, toolOutput, toolOutputPart } from "eve/tools";
 import type { ComputerBatchParams } from "@onkernel/sdk/resources/browsers/computer";
 import { z } from "zod";
@@ -90,6 +93,7 @@ const actionSchema = z.object({
 });
 
 const inputSchema = z.object({
+  dialog_review: dialogReview.optional(),
   session_id: z.string().min(1),
   actions: z.array(actionSchema).min(1).max(20),
 });
@@ -110,89 +114,26 @@ export default defineTool({
     const scope = await requireWorkerScope(context);
     await requireOwnedBrowserSession(scope, input.session_id);
 
-    const computer = kernel.browsers.computer;
-    const data: unknown[] = [];
-    let pendingActions: ComputerBatchParams.Action[] = [];
-    let screenshotBase64: string | undefined;
-
-    const flushPendingActions = async () => {
-      if (pendingActions.length === 0) return;
-      const actions = pendingActions;
-      pendingActions = [];
-      await computer.batch(
-        input.session_id,
-        { actions },
-        { signal: context.abortSignal }
-      );
-    };
-
-    /* oxlint-disable eslint/no-await-in-loop -- Computer actions must execute in user-specified order and batching is flushed at observation boundaries. */
-    for (const action of input.actions) {
-      const batchAction = toBatchAction(action);
-      if (batchAction) {
-        pendingActions.push(batchAction);
-        continue;
-      }
-
-      await flushPendingActions();
-      switch (action.type) {
-        case "write_clipboard":
-          await computer.writeClipboard(
-            input.session_id,
-            requiredAction(action.write_clipboard, action.type),
-            { signal: context.abortSignal }
-          );
-          break;
-        case "read_clipboard":
-          data.push(
-            await computer.readClipboard(input.session_id, {
-              signal: context.abortSignal,
-            })
-          );
-          break;
-        case "get_mouse_position":
-          data.push(
-            await computer.getMousePosition(input.session_id, {
-              signal: context.abortSignal,
-            })
-          );
-          break;
-        case "screenshot": {
-          screenshotBase64 = await withVaultScreenshotMask(
-            input.session_id,
-            context.abortSignal,
-            async () => {
-              const response = await computer.captureScreenshot(
-                input.session_id,
-                action.screenshot,
-                { signal: context.abortSignal }
-              );
-              return Buffer.from(await response.arrayBuffer()).toString(
-                "base64"
-              );
-            }
-          );
-          break;
-        }
-        case "click_mouse":
-        case "drag_mouse":
-        case "move_mouse":
-        case "press_key":
-        case "scroll":
-        case "set_cursor":
-        case "sleep":
-        case "type_text":
-          throw new Error(`Computer action ${action.type} was not batched.`);
-      }
-    }
-    /* oxlint-enable eslint/no-await-in-loop */
-    await flushPendingActions();
-
-    return outputSchema.parse({
-      data: data.length > 0 ? data : undefined,
-      message: `Executed ${String(input.actions.length)} computer action${input.actions.length === 1 ? "" : "s"}.`,
-      mimeType: screenshotBase64 ? "image/png" : undefined,
-      screenshotBase64,
+    return withBrowserLoopSessionLock(input.session_id, async () => {
+      if (
+        input.actions.some(
+          (action) =>
+            ![
+              "screenshot",
+              "read_clipboard",
+              "get_mouse_position",
+              "sleep",
+            ].includes(action.type)
+        )
+      )
+        await checkBrowserDialog(
+          input.session_id,
+          context.session.turn.id,
+          context.abortSignal,
+          undefined,
+          input.dialog_review
+        );
+      return executeActions(input, context.abortSignal);
     });
   },
   toModelOutput(output) {
@@ -269,4 +210,88 @@ function toBatchAction(
       return null;
   }
   throw new Error("Unsupported computer action.");
+}
+
+async function executeActions(
+  input: z.infer<typeof inputSchema>,
+  signal: AbortSignal
+) {
+  const computer = kernel.browsers.computer;
+  const data: unknown[] = [];
+  let pendingActions: ComputerBatchParams.Action[] = [];
+  let screenshotBase64: string | undefined;
+
+  const flushPendingActions = async () => {
+    if (pendingActions.length === 0) return;
+    const actions = pendingActions;
+    pendingActions = [];
+    await computer.batch(input.session_id, { actions }, { signal: signal });
+  };
+
+  /* oxlint-disable eslint/no-await-in-loop -- Computer actions must execute in user-specified order and batching is flushed at observation boundaries. */
+  for (const action of input.actions) {
+    const batchAction = toBatchAction(action);
+    if (batchAction) {
+      pendingActions.push(batchAction);
+      continue;
+    }
+
+    await flushPendingActions();
+    switch (action.type) {
+      case "write_clipboard":
+        await computer.writeClipboard(
+          input.session_id,
+          requiredAction(action.write_clipboard, action.type),
+          { signal: signal }
+        );
+        break;
+      case "read_clipboard":
+        data.push(
+          await computer.readClipboard(input.session_id, {
+            signal: signal,
+          })
+        );
+        break;
+      case "get_mouse_position":
+        data.push(
+          await computer.getMousePosition(input.session_id, {
+            signal: signal,
+          })
+        );
+        break;
+      case "screenshot": {
+        screenshotBase64 = await withVaultScreenshotMask(
+          input.session_id,
+          signal,
+          async () => {
+            const response = await computer.captureScreenshot(
+              input.session_id,
+              action.screenshot,
+              { signal: signal }
+            );
+            return Buffer.from(await response.arrayBuffer()).toString("base64");
+          }
+        );
+        break;
+      }
+      case "click_mouse":
+      case "drag_mouse":
+      case "move_mouse":
+      case "press_key":
+      case "scroll":
+      case "set_cursor":
+      case "sleep":
+      case "type_text":
+        throw new Error(`Computer action ${action.type} was not batched.`);
+    }
+  }
+  /* oxlint-enable eslint/no-await-in-loop */
+  await flushPendingActions();
+
+  return outputSchema.parse({
+    data: data.length > 0 ? data : undefined,
+    message: `Executed ${String(input.actions.length)} computer action${input.actions.length === 1 ? "" : "s"}.`,
+    mimeType: screenshotBase64 ? "image/png" : undefined,
+    screenshotBase64,
+  });
 }

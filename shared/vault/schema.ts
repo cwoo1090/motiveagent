@@ -18,7 +18,16 @@ const vaultCreateItemKindSchema = vaultItemKindSchema.extract([
   "payment",
   "address",
   "contact",
+  "token",
 ]);
+
+const apiKeyServiceSchema = z
+  .string()
+  .trim()
+  .regex(/^[\p{L}\d][\p{L}\d ._-]{0,59}$/u, "Enter the service name.")
+  .refine((name) => !/[\w-]{24,}/u.test(name), "Enter only the service name.");
+export const apiKeyValueSchema = z.string().min(1).max(4096).regex(/^\S+$/u);
+export const apiKeyRotationHint = "교체 필요";
 
 const vaultItemSchema = z.object({
   account: z.string(),
@@ -217,7 +226,19 @@ export const vaultCreateItemSchema = z
       contact: contactVaultPayloadStringSchema,
       login: loginVaultPayloadStringSchema,
       payment: paymentCardSecretStringSchema,
+      token: apiKeyValueSchema,
     }[input.kind];
+    if (
+      input.kind === "token" &&
+      (!apiKeyServiceSchema.safeParse(input.label).success ||
+        input.label.includes(input.secret))
+    ) {
+      context.addIssue({
+        code: "custom",
+        message: "Use a service name without the key.",
+        path: ["label"],
+      });
+    }
     if (!secretSchema.safeParse(input.secret).success) {
       context.addIssue({
         code: "custom",
@@ -237,6 +258,11 @@ export const vaultImportItemsSchema = z
   .max(3_000);
 
 export const vaultSetupRequestSchema = z.union([
+  z.strictObject({
+    kind: z.literal("token"),
+    label: apiKeyServiceSchema.optional(),
+    target: z.literal("vault"),
+  }),
   z
     .object({
       identifierType: loginIdentifierTypeSchema,
@@ -248,7 +274,7 @@ export const vaultSetupRequestSchema = z.union([
     .strict(),
   z
     .object({
-      kind: vaultCreateItemKindSchema.exclude(["login"]),
+      kind: vaultCreateItemKindSchema.exclude(["login", "token"]),
       label: z.string().trim().min(1).max(120).optional(),
       target: z.literal("vault"),
     })

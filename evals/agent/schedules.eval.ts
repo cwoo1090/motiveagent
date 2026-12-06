@@ -1,5 +1,7 @@
 import { defineEval } from "eve/evals";
 import { isDeepStrictEqual } from "node:util";
+import { z } from "zod";
+import { scheduleRegistration } from "@agent/lib/schedules/tools";
 import {
   agentEvalTags,
   assertPlainTextDelivery,
@@ -42,8 +44,24 @@ export default cases.map((testCase) =>
       const turn = await t.send(testCase.prompt);
       turn.expectOk();
       turn.succeeded();
-      turn.calledTool("schedules-create", {
-        input: (input) => isDeepStrictEqual(input, testCase.expected),
+      turn.calledTool("watches_create", {
+        input(input) {
+          const fields = z.object({ rule: z.unknown() }).safeParse(input);
+          if (!fields.success) return false;
+          const raw = z.string().safeParse(fields.data.rule);
+          try {
+            const rule = scheduleRegistration.safeParse(
+              raw.success ? JSON.parse(raw.data) : fields.data.rule
+            );
+            if (!rule.success) return false;
+            return isDeepStrictEqual(rule.data, {
+              kind: "schedule",
+              ...testCase.expected,
+            });
+          } catch {
+            return false;
+          }
+        },
         status: "completed",
         count: 1,
       });

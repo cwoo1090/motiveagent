@@ -1,0 +1,4 @@
+ALTER TABLE "scheduled_agent_jobs" DROP CONSTRAINT "scheduled_agent_jobs_conversation_channel_check";--> statement-breakpoint
+ALTER TABLE "scheduled_agent_jobs" DROP CONSTRAINT "scheduled_agent_jobs_conversation_id_check";--> statement-breakpoint
+ALTER TABLE "scheduled_agent_jobs" ADD CONSTRAINT "scheduled_agent_jobs_conversation_channel_check" CHECK ("scheduled_agent_jobs"."conversation_channel" IN ('eve', 'linq', 'telegram'));--> statement-breakpoint
+ALTER TABLE "scheduled_agent_jobs" ADD CONSTRAINT "scheduled_agent_jobs_conversation_id_check" CHECK ("scheduled_agent_jobs"."conversation_id" <> '' AND ("scheduled_agent_jobs"."conversation_channel" <> 'telegram' OR ("scheduled_agent_jobs"."conversation_id" ~ '^[1-9][0-9]{0,15}$' AND "scheduled_agent_jobs"."created_by_user_id" = 'telegram:' || "scheduled_agent_jobs"."conversation_id")));

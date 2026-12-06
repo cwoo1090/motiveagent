@@ -26,14 +26,17 @@ export interface ChatAgent extends Pick<
   readonly hasOlder: boolean;
   readonly isLoadingOlder: boolean;
   readonly loadOlder: () => Promise<void>;
+  readonly receivedAt?: ReadonlyMap<string, string>;
   readonly respond: <TOutput = unknown>(
     answers: readonly Answer[],
     options?: RespondTurnOptions<TOutput>
   ) => Promise<void>;
   readonly resume: () => Promise<void>;
+  /** Resolves when the server accepts the message. Reply streaming continues separately. */
   readonly send: <TOutput = unknown>(
     message: MessageContent,
     options?: SendTurnOptions<TOutput>
   ) => Promise<void>;
   readonly status: ChatAgentStatus;
+  readonly submittedAt?: ReadonlyMap<string, string>;
 }

@@ -1,3 +1,6 @@
+import { dialogReview } from "../lib/dialog/review";
+import { checkBrowserDialog } from "../lib/dialog/repetition";
+import { withBrowserLoopSessionLock } from "../lib/semantic-loop";
 import {
   Link,
   LinkApiError,
@@ -35,6 +38,7 @@ const paymentFieldSchema = z.strictObject({
 
 const inputSchema = z
   .strictObject({
+    dialog_review: dialogReview.optional(),
     browserSessionId: z.string().trim().min(1).max(500),
     spendRequestId: z.string().regex(/^[A-Za-z0-9_-]{1,200}$/u),
     amount: z.number().int().positive().max(Number.MAX_SAFE_INTEGER),
@@ -235,68 +239,77 @@ export default defineTool({
       ] as const
     ).map(([token, value]) => ({ id: randomUUID(), token, value }));
 
-    try {
-      // The existing injector rechecks the origin and masks filled card fields.
-      const result = input.fields
-        ? await fillKernelPaymentFields({
-            browserSessionId: input.browserSessionId,
-            pageUrl: z.url().parse(input.pageUrl),
-            expectedOrigin: origin,
-            fields: input.fields.map((binding) => {
-              if (binding.field === "postal_code") {
-                const value = card.billing_address.postal_code;
-                if (!value)
-                  throw new Error(
-                    "Link has not supplied this card's billing ZIP."
-                  );
+    return withBrowserLoopSessionLock(input.browserSessionId, async () => {
+      await checkBrowserDialog(
+        input.browserSessionId,
+        context.session.turn.id,
+        context.abortSignal,
+        undefined,
+        input.dialog_review
+      );
+      try {
+        // The existing injector rechecks the origin and masks filled card fields.
+        const result = input.fields
+          ? await fillKernelPaymentFields({
+              browserSessionId: input.browserSessionId,
+              pageUrl: z.url().parse(input.pageUrl),
+              expectedOrigin: origin,
+              fields: input.fields.map((binding) => {
+                if (binding.field === "postal_code") {
+                  const value = card.billing_address.postal_code;
+                  if (!value)
+                    throw new Error(
+                      "Link has not supplied this card's billing ZIP."
+                    );
+                  return {
+                    selector: binding.selector,
+                    frameUrl: binding.frameUrl,
+                    value,
+                    token: "postal-code",
+                  };
+                }
+                const values = {
+                  name: card.billing_address.name,
+                  number: card.number,
+                  exp_month: String(card.exp_month).padStart(2, "0"),
+                  exp_year: String(card.exp_year),
+                  expiration: `${String(card.exp_month).padStart(2, "0")}/${binding.format === "MM/YY" ? String(card.exp_year).slice(-2) : String(card.exp_year)}`,
+                  cvc: card.cvc,
+                };
                 return {
                   selector: binding.selector,
                   frameUrl: binding.frameUrl,
-                  value,
-                  token: "postal-code",
+                  value: values[binding.field],
+                  token:
+                    binding.field === "exp_month" ? "cc-exp-month" : undefined,
                 };
-              }
-              const values = {
-                name: card.billing_address.name,
-                number: card.number,
-                exp_month: String(card.exp_month).padStart(2, "0"),
-                exp_year: String(card.exp_year),
-                expiration: `${String(card.exp_month).padStart(2, "0")}/${binding.format === "MM/YY" ? String(card.exp_year).slice(-2) : String(card.exp_year)}`,
-                cvc: card.cvc,
-              };
-              return {
-                selector: binding.selector,
-                frameUrl: binding.frameUrl,
-                value: values[binding.field],
-                token:
-                  binding.field === "exp_month" ? "cc-exp-month" : undefined,
-              };
-            }),
-            signal: context.abortSignal,
-          })
-        : await fillWithKernelNativeAutofill({
-            browserSessionId: input.browserSessionId,
-            claims,
-            expectedOrigin: origin,
-            kind: "payment",
-            signal: context.abortSignal,
-            pageUrl: input.pageUrl,
-          });
-      return {
-        success: true as const,
-        spendRequestId: input.spendRequestId,
-        origin: result.origin,
-        amount: input.amount,
-        currency: input.currency,
-        filledClaims: result.filledClaims,
-      };
-    } catch (error) {
-      // Other injector errors may echo browser state, so only a
-      // PaymentFillError's checkout-state message reaches the worker.
-      // oxlint-disable-next-line eslint/preserve-caught-error -- The cause is withheld for the same reason.
-      throw new Error(
-        `${error instanceof PaymentFillError ? `${error.message} ` : ""}Link card filling could not be confirmed. Check field bindings and the current checkout without reading payment values; do not submit or retry blindly.`
-      );
-    }
+              }),
+              signal: context.abortSignal,
+            })
+          : await fillWithKernelNativeAutofill({
+              browserSessionId: input.browserSessionId,
+              claims,
+              expectedOrigin: origin,
+              kind: "payment",
+              signal: context.abortSignal,
+              pageUrl: input.pageUrl,
+            });
+        return {
+          success: true as const,
+          spendRequestId: input.spendRequestId,
+          origin: result.origin,
+          amount: input.amount,
+          currency: input.currency,
+          filledClaims: result.filledClaims,
+        };
+      } catch (error) {
+        // Other injector errors may echo browser state, so only a
+        // PaymentFillError's checkout-state message reaches the worker.
+        // oxlint-disable-next-line eslint/preserve-caught-error -- The cause is withheld for the same reason.
+        throw new Error(
+          `${error instanceof PaymentFillError ? `${error.message} ` : ""}Link card filling could not be confirmed. Check field bindings and the current checkout without reading payment values; do not submit or retry blindly.`
+        );
+      }
+    });
   },
 });

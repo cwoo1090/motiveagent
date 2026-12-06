@@ -30,6 +30,28 @@ describe("agent messages", () => {
     expect(markup).toContain("Hello from ordinary assistant output.");
   });
 
+  it.each([undefined, "https://example.com/chart", "../other", "not-a-uuid"])(
+    "keeps the delivered text when the chart ID is absent or invalid (%s)",
+    (chartId) => {
+      const markup = renderToStaticMarkup(
+        <AgentMessage
+          canRespond={false}
+          chart={chartId ? { id: chartId } : undefined}
+          isStreaming={false}
+          message={{ id: "answer", parts: [], role: "assistant" }}
+          onAnswers={() => undefined}
+          sentMessageParts={[
+            { type: "text", text: "가격 분석", state: "done" },
+          ]}
+          userVisibleOnly
+        />
+      );
+      expect(markup).toContain("가격 분석");
+      expect(markup).not.toContain("<iframe");
+      expect(markup).not.toContain("차트 크게 보기");
+    }
+  );
+
   it("renders only Linq-delivered content in the iMessage view", () => {
     const message = {
       id: "turn-1:assistant",

@@ -1,8 +1,7 @@
 import { createHash } from "node:crypto";
-import { calendar, type calendar_v3 } from "@googleapis/calendar";
+import type { calendar_v3 } from "@googleapis/calendar";
 import type { ToolContext } from "eve/tools";
 import { z } from "zod";
-import { googleApiErrorStatus, withGoogleAuth } from "./client";
 
 export const calendarEventSchema = z.object({
   attendees: z.array(z.email()).max(50).default([]),
@@ -114,6 +113,7 @@ export async function createCalendarEvent(
       );
       return data;
     } catch (error) {
+      const { googleApiErrorStatus } = await import("./client");
       if (googleApiErrorStatus(error) !== 409) throw error;
       const { data } = await client.events.get(
         { calendarId: payload.calendarId, eventId },
@@ -124,10 +124,14 @@ export async function createCalendarEvent(
   });
 }
 
-function withCalendar<T>(
+async function withCalendar<T>(
   ctx: ToolContext,
-  execute: (client: ReturnType<typeof calendar>) => Promise<T>
+  execute: (client: calendar_v3.Calendar) => Promise<T>
 ) {
+  const [{ calendar }, { withGoogleAuth }] = await Promise.all([
+    import("@googleapis/calendar"),
+    import("./client"),
+  ]);
   return withGoogleAuth(ctx, (auth) =>
     execute(calendar({ auth, version: "v3" }))
   );

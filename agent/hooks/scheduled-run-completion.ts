@@ -1,4 +1,5 @@
-import { openInteractions, reply } from "eve/events";
+import { calls, openInteractions, reply } from "eve/events";
+import { z } from "zod";
 import { defineHook } from "eve/hooks";
 import { contentText } from "@agent/lib/content-text";
 import { scheduledRunIdentity } from "@agent/lib/schedules/identity";
@@ -9,6 +10,11 @@ import {
   releaseScheduledAgentRun,
   waitForScheduledAgentRunInput,
 } from "@db/services/scheduled-agent-jobs";
+
+const chartReceipt = z.object({
+  status: z.literal("chart_ready"),
+  id: z.uuid(),
+});
 
 const workerRuntimeLimitMs = 6 * 60 * 60_000;
 
@@ -106,12 +112,42 @@ export default defineHook({
         logDeadLetterReportQueued(status, identity.runId, ctx.session.id);
         return;
       }
-      const message = contentText(replyParts).trim().slice(0, 4_000);
+      const worker =
+        ctx.session.auth.current?.authenticator === "scheduled-worker"
+          ? ctx.session.auth.current
+          : ctx.session.auth.initiator;
+      const telegram =
+        worker?.authenticator === "scheduled-worker" &&
+        worker.attributes.conversationChannel === "telegram";
+      const text = contentText(replyParts).trim();
+      const message = telegram ? text : text.slice(0, 4_000);
+      const completedTools = telegram
+        ? calls(ctx.view, { kind: "tool", turnId: event.data.turnId }).filter(
+            (call) => call.outcome === "completed"
+          )
+        : [];
+      const silent =
+        !message && completedTools.some((call) => call.name === "no_reply");
+      // The chart comes from an executed tool in this worker turn, never from an
+      // arbitrary identifier in the model's final prose.
+      const chart = silent
+        ? undefined
+        : completedTools
+            .filter(
+              (call) =>
+                call.name === "create_price_chart" ||
+                call.name === "annotate_price_chart"
+            )
+            .map((call) => chartReceipt.safeParse(call.output).data)
+            .findLast((item) => item !== undefined);
+
       const outcome = scheduledRunOutcomeSchema.parse(
-        message
+        message || chart
           ? {
               kind: "result",
-              summary: message,
+              summary: message || "예약한 차트가 준비됐어요.",
+              ...(telegram && { telegramLayout: "markdown-bubbles" }),
+              ...(chart && { artifacts: [{ id: chart.id }] }),
               urgency: "normal",
             }
           : {

@@ -1,7 +1,10 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import type { DeliveryConsumed } from "eve/events";
+import type { DeliveryConsumed, TurnSettled } from "eve/events";
 import type { HookContext } from "eve/hooks";
-import type { saveChat } from "@db/services/chats";
+import type {
+  recordSessionUsage,
+  recordOwnedChatActivity,
+} from "@db/services/chats";
 import type { ensureScope } from "@db/services/scope";
 import type { claimSession } from "@db/services/sessions";
 import sessionOwner from "@agent/hooks/session-owner";
@@ -9,11 +12,15 @@ import { hookContextFor } from "@tests/helpers/hook-context";
 
 const mocks = vi.hoisted(() => ({
   claimSession: vi.fn<typeof claimSession>(),
+  recordOwnedChatActivity: vi.fn<typeof recordOwnedChatActivity>(),
   ensureScope: vi.fn<typeof ensureScope>(),
-  saveChat: vi.fn<typeof saveChat>(),
+  recordSessionUsage: vi.fn<typeof recordSessionUsage>(),
 }));
 
-vi.mock("@db/services/chats", () => ({ saveChat: mocks.saveChat }));
+vi.mock("@db/services/chats", () => ({
+  recordOwnedChatActivity: mocks.recordOwnedChatActivity,
+  recordSessionUsage: mocks.recordSessionUsage,
+}));
 vi.mock("@db/services/scope", () => ({ ensureScope: mocks.ensureScope }));
 vi.mock("@db/services/sessions", () => ({
   claimSession: mocks.claimSession,
@@ -50,38 +57,71 @@ function contextFor(kind: HookContext["channel"]["kind"]) {
 beforeEach(() => {
   vi.clearAllMocks();
   mocks.claimSession.mockResolvedValue();
+  mocks.recordOwnedChatActivity.mockResolvedValue(true);
   mocks.ensureScope.mockResolvedValue();
-  mocks.saveChat.mockResolvedValue();
 });
 
 describe("session ownership hook", () => {
-  it("repairs ownership before indexing a received message", async () => {
-    const handler = sessionOwner.events["delivery.consumed"];
-    expect(handler).toBeDefined();
-
-    await handler?.(consumed, contextFor("channel:linq"));
-
-    expect(mocks.ensureScope).toHaveBeenCalledWith(scope);
-    expect(mocks.claimSession).toHaveBeenCalledWith(scope, "session-1");
-    expect(mocks.saveChat).toHaveBeenCalledWith(scope, {
-      channel: "channel:linq",
-      sessionId: "session-1",
-    });
-    expect(mocks.ensureScope.mock.invocationCallOrder[0]).toBeLessThan(
-      mocks.claimSession.mock.invocationCallOrder[0] ?? 0
+  it("meters a settled WebChat when no browser is connected", async () => {
+    const event: TurnSettled = {
+      type: "turn.settled",
+      data: { turnId: "t", outcome: "completed", reply: [] },
+    };
+    const ctx = contextFor("channel:eve");
+    await sessionOwner.events["turn.settled"]?.(event, ctx);
+    expect(mocks.recordSessionUsage).toHaveBeenCalledWith(
+      scope,
+      "session-1",
+      "channel:eve",
+      {
+        inputTokens: 0,
+        outputTokens: 0,
+        costUsd: null,
+      }
     );
-    expect(mocks.claimSession.mock.invocationCallOrder[0]).toBeLessThan(
-      mocks.saveChat.mock.invocationCallOrder[0] ?? 0
-    );
+    mocks.recordSessionUsage.mockRejectedValueOnce(new Error("unavailable"));
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    try {
+      await expect(
+        sessionOwner.events["turn.settled"]?.(event, ctx)
+      ).resolves.toBeUndefined();
+      expect(warn).toHaveBeenCalledOnce();
+    } finally {
+      warn.mockRestore();
+    }
   });
 
-  it("records the web channel for HTTP messages", async () => {
-    const handler = sessionOwner.events["delivery.consumed"];
-    await handler?.(consumed, contextFor("channel:eve"));
+  it.each(["channel:eve", "channel:telegram", "channel:chat-task"] as const)(
+    "indexes an owned session on %s without provisioning the same owner again",
+    async (kind) => {
+      await sessionOwner.events["delivery.consumed"]?.(
+        consumed,
+        contextFor(kind)
+      );
+      expect(mocks.recordOwnedChatActivity).toHaveBeenCalledExactlyOnceWith(
+        scope,
+        "session-1",
+        kind
+      );
+      expect(mocks.ensureScope).not.toHaveBeenCalled();
+      expect(mocks.claimSession).not.toHaveBeenCalled();
+    }
+  );
 
-    expect(mocks.saveChat).toHaveBeenCalledWith(scope, {
-      channel: "channel:eve",
-      sessionId: "session-1",
-    });
+  it("repairs a missing claim before retrying the scoped write", async () => {
+    mocks.recordOwnedChatActivity.mockResolvedValueOnce(false);
+    await sessionOwner.events["delivery.consumed"]?.(
+      consumed,
+      contextFor("channel:linq")
+    );
+    expect(mocks.ensureScope).toHaveBeenCalledWith(scope);
+    expect(mocks.claimSession).toHaveBeenCalledWith(scope, "session-1");
+    expect(mocks.recordOwnedChatActivity.mock.calls).toEqual([
+      [scope, "session-1", "channel:linq"],
+      [scope, "session-1", "channel:linq"],
+    ]);
+    expect(mocks.claimSession.mock.invocationCallOrder[0]).toBeLessThan(
+      mocks.recordOwnedChatActivity.mock.invocationCallOrder[1] ?? 0
+    );
   });
 });

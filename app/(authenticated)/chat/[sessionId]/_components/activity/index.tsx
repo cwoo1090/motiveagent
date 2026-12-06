@@ -16,6 +16,7 @@ import {
   collectSubagentSessions,
   getSubagentStatus,
 } from "@app/_lib/subagent-sessions";
+import { combineChatTaskUsage } from "@shared/chat/task-usage";
 import type { ChatUsage } from "@shared/chat/schema";
 import { cn } from "@web/components/class-names";
 import type { TraceView } from "../../_lib/trace-view";
@@ -33,6 +34,7 @@ export function SubagentPanel({
   onTraceViewChange,
   sessionId,
   traceView,
+  taskUsages,
   view,
 }: {
   readonly childOpenings: readonly Extract<
@@ -45,6 +47,7 @@ export function SubagentPanel({
   readonly onTraceViewChange: (view: TraceView) => void;
   readonly sessionId: string;
   readonly traceView: TraceView;
+  readonly taskUsages?: readonly (ChatUsage | null)[];
   readonly view: SessionView;
 }) {
   const [selectedId, setSelectedId] = useState<string>();
@@ -59,7 +62,6 @@ export function SubagentPanel({
     events,
     historyComplete,
     initialUsage,
-    sessionId,
   });
 
   useEffect(() => {
@@ -126,8 +128,12 @@ export function SubagentPanel({
       sessions={sessions}
       statuses={statuses}
       traceView={traceView}
-      usage={usage}
-      usageLabel={usageLabel}
+      usage={combineChatTaskUsage(usage, taskUsages ?? [])}
+      usageLabel={
+        taskUsages?.some((task) => task?.costUsd == null)
+          ? "Recorded usage"
+          : usageLabel
+      }
       workingCount={workingCount}
     />
   );

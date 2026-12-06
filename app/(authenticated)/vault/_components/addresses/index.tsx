@@ -8,7 +8,7 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@web/components/ui/dialog";
-import { AddressForm } from "./form";
+import { AddressForm } from "@web/components/vault/address";
 import {
   useVaultSection,
   VaultItemBrowser,

@@ -1,0 +1,181 @@
+<!doctype html>
+<html lang="ko">
+  <head>
+    <meta charset="utf-8" />
+    <meta
+      name="viewport"
+      content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content"
+    />
+    <meta name="robots" content="noindex,nofollow" />
+    <meta name="referrer" content="no-referrer" />
+    <link rel="icon" href="data:," />
+    <title>주가 차트</title>
+    <link rel="stylesheet" href="/chart-assets/viewer.css" />
+    <script defer src="/chart-assets/lightweight-charts.js"></script>
+    <script type="module" src="/chart-assets/bootstrap.js"></script>
+  </head>
+  <body>
+    <main>
+      <p id="status" role="status">차트를 불러오는 중입니다.</p>
+      <noscript>차트를 열려면 자바스크립트를 켜주세요.</noscript>
+      <article id="snapshot" hidden>
+        <section class="quote" aria-labelledby="instrument-name">
+          <h1 id="instrument-name"></h1>
+          <div class="price-row">
+            <strong id="latest-price"></strong><span id="price-change"></span>
+          </div>
+        </section>
+        <section class="chart-section" aria-labelledby="chart-title">
+          <div class="chart-heading">
+            <div>
+              <h2 id="chart-title"></h2>
+              <p class="caption" id="coverage"></p>
+            </div>
+            <details id="chart-tools">
+              <summary>차트 도구</summary>
+              <div class="tools-panel">
+                <button
+                  type="button"
+                  id="add-indicator"
+                  aria-haspopup="dialog"
+                  aria-controls="study-picker"
+                >
+                  지표 추가 <span aria-hidden="true">+</span>
+                </button>
+                <button type="button" id="draw">추세선 그리기</button>
+                <button type="button" id="reset-annotation-positions" hidden>
+                  주석 위치 초기화
+                </button>
+                <button type="button" id="return-to-analysis" hidden>
+                  분석 구간으로 돌아가기
+                </button>
+                <p id="callout-guide" class="caption" hidden>
+                  주석 박스를 끌어 옮기면 이 브라우저에 위치가 저장돼요.
+                </p>
+                <div id="indicator-options">
+                  <label
+                    ><input type="checkbox" id="show-volume" />거래량</label
+                  >
+                </div>
+                <details class="chart-info">
+                  <summary>차트 정보</summary>
+                  <p id="flow-caption" hidden></p>
+                  <p id="flow-attribution" hidden>
+                    수급 자료 제공 <a id="flow-source" rel="noreferrer"></a>
+                  </p>
+                  <p id="sector-attribution" hidden></p>
+                  <p>자료 제공 <a id="source" rel="noreferrer"></a></p>
+                  <p>
+                    <a href="https://www.tradingview.com/" rel="noreferrer"
+                      >TradingView Lightweight Charts™</a
+                    >
+                    · Copyright © 2025 TradingView, Inc.
+                  </p>
+                </details>
+              </div>
+            </details>
+          </div>
+          <p class="caption" id="sector-performance" hidden></p>
+          <p class="caption" id="reference-price" hidden></p>
+          <div id="annotation-legend" aria-label="분석 주석" hidden></div>
+          <div id="study-legend" aria-label="가격 지표"></div>
+          <p class="caption" id="draw-guide" role="status"></p>
+          <div class="plot-wrap">
+            <p id="history-status" class="caption" role="status"></p>
+            <figure
+              id="chart"
+              aria-labelledby="chart-title"
+              aria-describedby="reference-price draw-guide"
+            ></figure>
+            <div
+              id="bar-tooltip"
+              role="region"
+              aria-label="선택한 봉 상세"
+              hidden
+            >
+              <strong id="selected-time"></strong
+              ><span id="flow-publication"></span>
+              <p id="selected-annotation"></p>
+              <dl id="selected-values">
+                <div>
+                  <dt>시가</dt>
+                  <dd id="open"></dd>
+                </div>
+                <div>
+                  <dt>고가</dt>
+                  <dd id="high"></dd>
+                </div>
+                <div>
+                  <dt>저가</dt>
+                  <dd id="low"></dd>
+                </div>
+                <div>
+                  <dt>종가</dt>
+                  <dd id="close"></dd>
+                </div>
+                <div>
+                  <dt>거래량</dt>
+                  <dd id="volume"></dd>
+                </div>
+              </dl>
+            </div>
+          </div>
+        </section>
+      </article>
+    </main>
+    <dialog id="study-picker" aria-labelledby="picker-title">
+      <div class="picker-surface">
+        <header class="picker-heading">
+          <h2 id="picker-title" tabindex="-1" autofocus>지표 추가</h2>
+          <form method="dialog">
+            <button
+              type="submit"
+              class="picker-close"
+              aria-label="지표 추가 닫기"
+            >
+              <svg
+                viewBox="0 0 24 24"
+                width="20"
+                height="20"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="1.75"
+                stroke-linecap="round"
+                aria-hidden="true"
+              >
+                <path d="m6 6 12 12M18 6 6 18" />
+              </svg>
+            </button>
+          </form>
+        </header>
+        <div class="picker-search">
+          <svg
+            viewBox="0 0 24 24"
+            width="20"
+            height="20"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="1.75"
+            stroke-linecap="round"
+            aria-hidden="true"
+          >
+            <circle cx="10.5" cy="10.5" r="6.5" />
+            <path d="m16 16 4.5 4.5" />
+          </svg>
+          <input
+            type="search"
+            id="study-search"
+            aria-label="지표 검색"
+            placeholder="이름 또는 약어로 검색"
+            autocomplete="off"
+            enterkeyhint="search"
+            spellcheck="false"
+          />
+        </div>
+        <div id="picker-filters" role="group" aria-label="지표 분류"></div>
+        <p id="picker-feedback" role="status"></p>
+        <div id="picker-list"></div>
+      </div>
+    </dialog>
+  </body>
+</html>

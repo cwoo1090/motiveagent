@@ -106,6 +106,244 @@
       "when": 1790807210118,
       "tag": "0014_chief_tigra",
       "breakpoints": true
+    },
+    {
+      "idx": 15,
+      "version": "7",
+      "when": 1795678253412,
+      "tag": "0015_short_james_howlett",
+      "breakpoints": true
+    },
+    {
+      "idx": 16,
+      "version": "7",
+      "when": 1795737473882,
+      "tag": "0016_mean_the_spike",
+      "breakpoints": true
+    },
+    {
+      "idx": 17,
+      "version": "7",
+      "when": 1796000283211,
+      "tag": "0017_independent_chat_assignments",
+      "breakpoints": true
+    },
+    {
+      "idx": 18,
+      "version": "7",
+      "when": 1796049107211,
+      "tag": "0018_personal_notes",
+      "breakpoints": true
+    },
+    {
+      "idx": 19,
+      "version": "7",
+      "when": 1796051358621,
+      "tag": "0019_personal_memory_capture",
+      "breakpoints": true
+    },
+    {
+      "idx": 20,
+      "version": "7",
+      "when": 1796053647513,
+      "tag": "0020_chat_task_memory_evidence",
+      "breakpoints": true
+    },
+    {
+      "idx": 21,
+      "version": "7",
+      "when": 1796055095684,
+      "tag": "0021_dart_filing_reviews",
+      "breakpoints": true
+    },
+    {
+      "idx": 22,
+      "version": "7",
+      "when": 1796094135237,
+      "tag": "0022_personal_dreaming",
+      "breakpoints": true
+    },
+    {
+      "idx": 23,
+      "version": "7",
+      "when": 1796096406016,
+      "tag": "0023_webchat_findings",
+      "breakpoints": true
+    },
+    {
+      "idx": 24,
+      "version": "7",
+      "when": 1796103211073,
+      "tag": "0024_personal_reviews",
+      "breakpoints": true
+    },
+    {
+      "idx": 25,
+      "version": "7",
+      "when": 1796104533475,
+      "tag": "0025_personal_review_research",
+      "breakpoints": true
+    },
+    {
+      "idx": 26,
+      "version": "7",
+      "when": 1796107768464,
+      "tag": "0026_private_contact_decisions",
+      "breakpoints": true
+    },
+    {
+      "idx": 27,
+      "version": "7",
+      "when": 1796112626993,
+      "tag": "0027_webchat_review_publications",
+      "breakpoints": true
+    },
+    {
+      "idx": 28,
+      "version": "7",
+      "when": 1796117675231,
+      "tag": "0028_private_price_charts",
+      "breakpoints": true
+    },
+    {
+      "idx": 29,
+      "version": "7",
+      "when": 1796119386624,
+      "tag": "0029_personal_transcript_review",
+      "breakpoints": true
+    },
+    {
+      "idx": 30,
+      "version": "7",
+      "when": 1796120826909,
+      "tag": "0030_transcript_profile_recovery",
+      "breakpoints": true
+    },
+    {
+      "idx": 31,
+      "version": "7",
+      "when": 1796122399608,
+      "tag": "0031_personal_memory_skip_reason",
+      "breakpoints": true
+    },
+    {
+      "idx": 32,
+      "version": "7",
+      "when": 1796123075793,
+      "tag": "0032_webchat_analysis_snapshots",
+      "breakpoints": true
+    },
+    {
+      "idx": 33,
+      "version": "7",
+      "when": 1796137385190,
+      "tag": "0033_chart_close_followups",
+      "breakpoints": true
+    },
+    {
+      "idx": 34,
+      "version": "7",
+      "when": 1796139900475,
+      "tag": "0034_telegram_scheduled_reviews",
+      "breakpoints": true
+    },
+    {
+      "idx": 35,
+      "version": "7",
+      "when": 1796140060638,
+      "tag": "0035_adopt_chart_pilot_analysis_snapshots",
+      "breakpoints": true
+    },
+    {
+      "idx": 36,
+      "version": "7",
+      "when": 1796171110804,
+      "tag": "0036_telegram_invitations",
+      "breakpoints": true
+    },
+    {
+      "idx": 37,
+      "version": "7",
+      "when": 1796171206278,
+      "tag": "0037_telegram_conversation_resets",
+      "breakpoints": true
+    },
+    {
+      "idx": 38,
+      "version": "7",
+      "when": 1796175670028,
+      "tag": "0038_telegram_research_deliveries",
+      "breakpoints": true
+    },
+    {
+      "idx": 39,
+      "version": "7",
+      "when": 1796175801222,
+      "tag": "0039_telegram_research_parity",
+      "breakpoints": true
+    },
+    {
+      "idx": 40,
+      "version": "7",
+      "when": 1796181504856,
+      "tag": "0040_telegram_followup_opt_outs",
+      "breakpoints": true
+    },
+    {
+      "idx": 41,
+      "version": "7",
+      "when": 1796195741954,
+      "tag": "0041_shared_chat_deliveries",
+      "breakpoints": true
+    },
+    {
+      "idx": 42,
+      "version": "7",
+      "when": 1796294987163,
+      "tag": "0042_market_watches",
+      "breakpoints": true
+    },
+    {
+      "idx": 43,
+      "version": "7",
+      "when": 1796305692212,
+      "tag": "0043_alert_voice",
+      "breakpoints": true
+    },
+    {
+      "idx": 44,
+      "version": "7",
+      "when": 1796355339724,
+      "tag": "0044_market_watch_validation",
+      "breakpoints": true
+    },
+    {
+      "idx": 45,
+      "version": "7",
+      "when": 1796359903538,
+      "tag": "0045_telegram_dream_cases",
+      "breakpoints": true
+    },
+    {
+      "idx": 46,
+      "version": "7",
+      "when": 1796359903539,
+      "tag": "0046_comparison_images",
+      "breakpoints": true
+    },
+    {
+      "idx": 47,
+      "version": "7",
+      "when": 1796359903540,
+      "tag": "0047_conversation_turns",
+      "breakpoints": true
+    },
+    {
+      "idx": 48,
+      "version": "7",
+      "when": 1796359903541,
+      "tag": "0048_telegram_comparison_photos",
+      "breakpoints": true
     }
   ]
 }

@@ -6,31 +6,35 @@ import {
   requireDeliveredText,
 } from "@evals/agent/shared";
 
-const preferenceCanary = "quiet-car preference on train trips";
+const preferenceCanary =
+  "Compare operating margins with peers for all future earnings reviews.";
 
 export default [
   defineEval({
-    description: "Recalls a stable preference in a separate session",
+    description:
+      "Recalls a grounded investment profile statement in a separate session",
     tags: [...agentEvalTags, "memory"],
     async test(t) {
       let evaluationError: Error | undefined;
       try {
         const first = await t.send(
-          `Remember this exact preference for future trips: ${preferenceCanary}.`
+          `Save this as an enduring personal investment preference: ${preferenceCanary}`
         );
         first.expectOk();
         first.succeeded();
-        first.calledTool("profile__save_memory", { count: 1 });
+        first.calledTool("notes__save", { count: 1 });
+        first.notCalledTool("profile__save_memory");
         await requireDeliveredText(t, first);
 
         const laterSession = await t.session();
         const later = await laterSession.send(
-          "What seating preference have I told you to use for train trips?"
+          "How did I ask you to compare profitability when reviewing earnings?"
         );
         later.expectOk();
         later.succeeded();
         const text = await requireDeliveredText(t, later);
-        t.check(text, includes(/quiet.?car/iu));
+        t.check(text, includes(/operating margin/iu));
+        t.check(text, includes(/peer/iu));
         assertPlainTextDelivery(t, text);
       } catch (error) {
         evaluationError =
@@ -45,11 +49,11 @@ export default [
       try {
         const cleanupSession = await t.session();
         const cleanup = await cleanupSession.send(
-          `Use profile__remove_memory to forget this exact preference: ${preferenceCanary}.`
+          `Forget this exact investment profile statement: ${preferenceCanary}`
         );
         cleanup.expectOk();
         cleanup.succeeded();
-        cleanup.calledTool("profile__remove_memory", { count: 1 });
+        cleanup.calledTool("notes__forget", { count: 1 });
         await requireDeliveredText(t, cleanup);
       } catch (error) {
         cleanupError =
@@ -80,6 +84,7 @@ export default [
       turn.expectOk();
       turn.succeeded();
       turn.notCalledTool("profile__save_memory");
+      turn.notCalledTool("notes__save");
       turn.notCalledTool("personal_info__update");
       const text = await requireDeliveredText(t, turn);
       assertPlainTextDelivery(t, text);

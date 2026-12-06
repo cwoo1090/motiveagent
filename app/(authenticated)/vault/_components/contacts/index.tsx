@@ -8,7 +8,7 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@web/components/ui/dialog";
-import { ContactForm } from "./form";
+import { ContactForm } from "@web/components/vault/contact";
 import {
   useVaultSection,
   VaultItemBrowser,

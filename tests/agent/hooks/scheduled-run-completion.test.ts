@@ -106,7 +106,11 @@ interface TestPart {
 }
 
 /** A completed worker turn whose reply holds the given parts. */
-function settledTurn(turnId: string, parts: readonly TestPart[]) {
+function settledTurn(
+  turnId: string,
+  parts: readonly TestPart[],
+  toolFacts: Fact[] = []
+) {
   const settled: TurnSettled = {
     data: {
       outcome: "completed",
@@ -126,6 +130,7 @@ function settledTurn(turnId: string, parts: readonly TestPart[]) {
         type: "turn.started",
       },
     ],
+    ...toolFacts.map((fact) => [fact]),
     ...parts.map((part): Fact[] => [
       {
         data: {
@@ -163,6 +168,8 @@ const completedRun = {
   },
   reportStatus: "pending" as const,
   reportSequence: 1,
+  telegramReportPartInFlight: false,
+  telegramReportPartsSent: 0,
   reportLeaseExpiresAt: null,
   reportLeaseToken: null,
   retryAt: null,
@@ -324,6 +331,152 @@ describe("scheduled run completion hook", () => {
         urgency: "normal",
       },
       new Date("2026-09-01T13:01:00.000Z")
+    );
+  });
+
+  it("retains the entire Telegram worker report and only attaches the chart actually issued in its turn", async () => {
+    const chartId = "00000000-0000-4000-8000-000000000099";
+    const text =
+      "실적과 변동성 분석. ".repeat(650) + "https://example.org/source";
+    const turnId = "turn-1";
+    const scope = { turnId, runId: "run-1" };
+    const { view, event } = settledTurn(
+      turnId,
+      [{ partId: "part-1", value: text }],
+      [
+        {
+          type: "model.requested",
+          data: { runId: scope.runId, owner: { turnId } },
+        },
+        {
+          type: "call.requested",
+          scope,
+          data: {
+            callId: "chart-call",
+            capability: { kind: "tool", name: "create_price_chart" },
+            owner: { runId: scope.runId },
+            input: {},
+          },
+        },
+        { type: "call.started", scope, data: { callId: "chart-call" } },
+        {
+          type: "call.settled",
+          scope,
+          data: {
+            callId: "chart-call",
+            outcome: "completed",
+            output: { status: "chart_ready", id: chartId },
+          },
+        },
+      ]
+    );
+    const now = "2026-09-01T13:01:00.000Z";
+    const principal = {
+      attributes: {
+        conversationChannel: "telegram",
+        scheduledRunId: runId,
+        scheduledRunLeaseToken: leaseToken,
+      },
+      authenticator: "scheduled-worker",
+      principalId: "telegram:123",
+      principalType: "user" as const,
+    };
+    await completionHook.events["turn.settled"]?.(
+      event,
+      workerContext(now, {
+        view,
+        auth: { initiator: principal, current: principal },
+      })
+    );
+    expect(services.complete).toHaveBeenCalledWith(
+      runId,
+      leaseToken,
+      {
+        kind: "result",
+        summary: text,
+        telegramLayout: "markdown-bubbles",
+        artifacts: [{ id: chartId }],
+        urgency: "normal",
+      },
+      new Date(now)
+    );
+  });
+
+  it("records an unmatched Telegram check without queuing its exploratory chart", async () => {
+    const outcome = {
+      kind: "nothing_to_report",
+      reason: "The scheduled task produced no useful update.",
+    } as const;
+    services.complete.mockResolvedValue({
+      run: { ...completedRun, outcome, reportStatus: "not_needed" },
+    });
+    const turnId = "turn-1";
+    const completedTools = [
+      {
+        name: "create_price_chart",
+        input: {},
+        output: {
+          status: "chart_ready",
+          id: "00000000-0000-4000-8000-000000000099",
+        },
+      },
+      {
+        name: "no_reply",
+        input: { reason: "The requested condition was not met." },
+        output: "No reply was sent.",
+      },
+    ] as const;
+    const toolFacts = completedTools.flatMap<Fact>(
+      ({ name, input, output }) => {
+        const scope = { turnId, runId: name };
+        return [
+          {
+            type: "model.requested",
+            data: { runId: name, owner: { turnId } },
+          },
+          {
+            type: "call.requested",
+            scope,
+            data: {
+              callId: name,
+              capability: { kind: "tool", name },
+              owner: { runId: name },
+              input,
+            },
+          },
+          { type: "call.started", scope, data: { callId: name } },
+          {
+            type: "call.settled",
+            scope,
+            data: { callId: name, outcome: "completed", output },
+          },
+        ];
+      }
+    );
+    const { view, event } = settledTurn(turnId, [], toolFacts);
+    const now = "2026-09-01T13:01:00.000Z";
+    const principal = {
+      attributes: {
+        conversationChannel: "telegram",
+        scheduledRunId: runId,
+        scheduledRunLeaseToken: leaseToken,
+      },
+      authenticator: "scheduled-worker",
+      principalId: "telegram:123",
+      principalType: "user" as const,
+    };
+    await completionHook.events["turn.settled"]?.(
+      event,
+      workerContext(now, {
+        view,
+        auth: { initiator: principal, current: principal },
+      })
+    );
+    expect(services.complete).toHaveBeenCalledExactlyOnceWith(
+      runId,
+      leaseToken,
+      outcome,
+      new Date(now)
     );
   });
 

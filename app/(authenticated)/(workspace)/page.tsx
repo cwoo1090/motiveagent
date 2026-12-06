@@ -1,7 +1,6 @@
 import {
   BotIcon,
   CloudIcon,
-  ImageIcon,
   MailIcon,
   MessageSquareIcon,
   WalletIcon,
@@ -18,12 +17,15 @@ import { Alert, AlertDescription, AlertTitle } from "@web/components/ui/alert";
 import { Badge } from "@web/components/ui/badge";
 import { Button } from "@web/components/ui/button";
 import { getGatewayModel } from "@db/services/settings";
+import { isWebChatPilotAvailable } from "@db/services/webchat-pilot";
 import { linkConfigured } from "@db/services/auth/link";
+import { openRouterHydrogen } from "@shared/chat/models";
 import { env } from "@shared/environment";
 import { googleWorkspaceTokenParams } from "@shared/google-workspace/connection";
 import { requireRequestScope } from "@web/auth/request-scope";
 import { GoogleWorkspaceAction } from "./_components/google-workspace-action";
 import { ModelSelector } from "./_components/model-selector";
+import { WebChatPilotSetting } from "./_components/webchat-pilot-setting";
 
 export default async function Page({ searchParams }: PageProps<"/">) {
   const google = (await searchParams).google;
@@ -33,9 +35,6 @@ export default async function Page({ searchParams }: PageProps<"/">) {
     getGatewayModel(scope),
   ]);
   const browserReady = true;
-  const imageStorageReady = Boolean(
-    env.BLOB_STORE_ID ?? env.BLOB_READ_WRITE_TOKEN
-  );
 
   return (
     <div className="mx-auto flex w-full max-w-4xl min-w-0 flex-col gap-8 px-4 py-6 sm:px-6 sm:py-8">
@@ -53,6 +52,7 @@ export default async function Page({ searchParams }: PageProps<"/">) {
 
       <ChannelsSection
         browserReady={browserReady}
+        pilotAvailable={isWebChatPilotAvailable(scope)}
         linqConfigured={env.LINQ_CONNECTOR !== undefined}
         linqPhoneNumber={env.LINQ_PHONE_NUMBER}
       />
@@ -70,24 +70,14 @@ export default async function Page({ searchParams }: PageProps<"/">) {
             label="Kernel browser"
           />
           <ConnectorRow
-            action={
-              <Badge variant={imageStorageReady ? "success" : "secondary"}>
-                {imageStorageReady ? "Connected" : "Setup required"}
-              </Badge>
-            }
-            description={
-              imageStorageReady
-                ? "Store browser images in a private Vercel Blob store."
-                : "Connect a private Vercel Blob store to share browser images."
-            }
-            icon={<ImageIcon />}
-            label="Vercel Blob"
-          />
-          <ConnectorRow
             action={<ModelSelector modelId={gatewayModel} />}
-            description={gatewayModel}
+            description={
+              gatewayModel === openRouterHydrogen.id
+                ? openRouterHydrogen.name
+                : gatewayModel
+            }
             icon={<BotIcon />}
-            label="AI Gateway model"
+            label="Chat model"
           />
         </div>
       </WorkspaceSection>
@@ -180,10 +170,12 @@ async function readGoogleWorkspaceConnection(
 
 export function ChannelsSection({
   browserReady,
+  pilotAvailable = false,
   linqConfigured,
   linqPhoneNumber,
 }: {
   readonly browserReady: boolean;
+  readonly pilotAvailable?: boolean;
   readonly linqConfigured: boolean;
   readonly linqPhoneNumber?: string;
 }) {
@@ -230,6 +222,7 @@ export function ChannelsSection({
           linqPhoneNumber,
         })}
       </p>
+      {pilotAvailable ? <WebChatPilotSetting /> : null}
     </WorkspaceSection>
   );
 }

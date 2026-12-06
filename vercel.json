@@ -4,7 +4,18 @@
   "installCommand": "pnpm install --frozen-lockfile",
   "routes": [
     {
+      "src": "^/eve/v1/telegram$",
+      "destination": { "type": "service", "service": "eve" }
+    },
+    {
       "src": "^/internal/scheduled-run/(report|respond)$",
+      "destination": {
+        "type": "service",
+        "service": "eve"
+      }
+    },
+    {
+      "src": "^/internal/chat-task/cancel$",
       "destination": {
         "type": "service",
         "service": "eve"

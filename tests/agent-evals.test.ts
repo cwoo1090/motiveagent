@@ -49,6 +49,37 @@ describe("agent eval supervisor", supervisorTestOptions, () => {
     );
   });
 
+  it("seeds Hydrogen only into the isolated database before running Eve", async () => {
+    const result = await runSupervisor(
+      {
+        DATABASE_URL: "postgresql://example.com/unrelated",
+        OPENROUTER_API_KEY: "test-openrouter-key",
+      },
+      ["--hydrogen", "--tag", "research-evidence"]
+    );
+
+    expect(result.code).toBe(0);
+    const lines = result.commands.trim().split("\n");
+    expect(lines[3]).toContain(
+      "pnpm exec tsx scripts/seed-agent-eval-model.ts 49152 postgresql://postgres:postgres@127.0.0.1:49152/open_instinct"
+    );
+    expect(lines[4]).toContain(
+      "pnpm exec eve eval agent --strict --max-concurrency 1 --tag research-evidence postgresql://postgres:postgres@127.0.0.1:49152/open_instinct"
+    );
+  });
+
+  it("requires OpenRouter credentials for Hydrogen before starting Docker", async () => {
+    const result = await runSupervisor(
+      { AI_GATEWAY_API_KEY: "test-gateway-key" },
+      ["--hydrogen"]
+    );
+    expect(result.code).toBe(1);
+    expect(result.commands).toBe("");
+    expect(result.stderr).toContain(
+      "Hydrogen agent evals require OPENROUTER_API_KEY."
+    );
+  });
+
   it.each([
     ["concurrency override", ["--max-concurrency", "8"]],
     ["remote target", ["--url", "https://example.com"]],

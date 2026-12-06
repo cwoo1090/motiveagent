@@ -1,11 +1,33 @@
+import { PGlite } from "@electric-sql/pglite";
+import { drizzle } from "drizzle-orm/pglite";
+import { migrate } from "drizzle-orm/pglite/migrator";
+import * as Database from "@db";
+import * as schema from "@db/schema";
+import {
+  issueTelegramInvitation,
+  redeemTelegramInvitation,
+} from "@db/services/telegram-invitations";
 import {
   SessionNotActiveError,
   type Delivery,
   type Session,
 } from "eve/sessions";
+import { accessScopeForUser } from "@shared/identity/access-scope";
 import type { ScheduleHandlerArgs, ScheduleToFn } from "eve/schedules";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  afterAll,
+  afterEach,
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  vi,
+} from "vitest";
 import type {
+  beginTelegramReportPart,
+  confirmTelegramReportPart,
+  suppressUncertainTelegramReport,
   claimReadyScheduledAgentRuns,
   claimScheduledReport,
   finalizeScheduledReport,
@@ -16,7 +38,15 @@ import type {
   setScheduledRunSession,
 } from "@db/services/scheduled-agent-jobs";
 
+vi.mock("@agent/lib/telegram/comparison-photo", () => ({
+  recoverTelegramComparisonPhotos: vi
+    .fn<() => Promise<void>>()
+    .mockResolvedValue(undefined),
+}));
 const services = vi.hoisted(() => ({
+  beginPart: vi.fn<typeof beginTelegramReportPart>(),
+  confirmPart: vi.fn<typeof confirmTelegramReportPart>(),
+  suppressUncertain: vi.fn<typeof suppressUncertainTelegramReport>(),
   claimReports: vi.fn<typeof claimScheduledReport>(),
   claimRuns: vi.fn<typeof claimReadyScheduledAgentRuns>(),
   finalizeReport: vi.fn<typeof finalizeScheduledReport>(),
@@ -31,6 +61,9 @@ const requests = vi.hoisted(() => ({
 }));
 
 vi.mock("@db/services/scheduled-agent-jobs", () => ({
+  beginTelegramReportPart: services.beginPart,
+  confirmTelegramReportPart: services.confirmPart,
+  suppressUncertainTelegramReport: services.suppressUncertain,
   claimReadyScheduledAgentRuns: services.claimRuns,
   claimScheduledReport: services.claimReports,
   finalizeScheduledReport: services.finalizeReport,
@@ -39,6 +72,11 @@ vi.mock("@db/services/scheduled-agent-jobs", () => ({
   releaseScheduledAgentRun: services.releaseRun,
   releaseScheduledReport: services.releaseReport,
   setScheduledRunSession: services.setSession,
+}));
+vi.mock("@agent/lib/recover-telegram-tasks", () => ({
+  recoverTelegramTasks: vi
+    .fn<() => Promise<void>>()
+    .mockResolvedValue(undefined),
 }));
 vi.mock("@agent/channels/linq", () => ({ default: { channel: "linq" } }));
 vi.mock("@agent/lib/schedules/request", () => ({
@@ -170,10 +208,196 @@ describe("dynamic schedule dispatch", () => {
 });
 
 describe("scheduled report delivery", () => {
+  const database = new PGlite();
+  beforeAll(async () => {
+    const fixture = drizzle(database, { schema });
+    await migrate(fixture, { migrationsFolder: "./db/migrations" });
+    // SAFETY: This test exercises the production invitation query with PGlite's compatible query builder.
+    // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- The PGlite driver is a local substitute for the production PostgreSQL driver.
+    vi.spyOn(Database, "db", "get").mockReturnValue(fixture as never);
+    const token = await issueTelegramInvitation("second_tester");
+    if (!(await redeemTelegramInvitation(token, "Second_Tester", "456"))) {
+      throw new Error("Could not enroll the second Telegram test account.");
+    }
+  });
+  afterAll(async () => {
+    vi.restoreAllMocks();
+    await database.close();
+  });
   beforeEach(() => {
     vi.clearAllMocks();
     services.releaseReport.mockResolvedValue(true);
   });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.unstubAllEnvs();
+  });
+  it("holds an interrupted in-flight report without repeating an uncertain message", async () => {
+    const report = scheduledReport();
+    Object.assign(report.job, {
+      conversationChannel: "telegram",
+      conversationId: "456",
+      createdByUserId: "telegram:456",
+      workspaceId: accessScopeForUser("telegram:456").workspaceId,
+    });
+    Object.assign(report.run, {
+      telegramReportPartsSent: 1,
+      telegramReportPartInFlight: true,
+    });
+    services.claimReports.mockResolvedValue(report);
+    const fetch = vi.fn<typeof globalThis.fetch>();
+    vi.stubGlobal("fetch", fetch);
+    await dispatchScheduledReport({ to: vi.fn<ScheduleToFn>() }, report.run.id);
+    expect(fetch).not.toHaveBeenCalled();
+    expect(services.suppressUncertain).toHaveBeenCalledWith(
+      report.run.id,
+      report.run.reportLeaseToken,
+      expect.stringMatching(/acknowledgement/u)
+    );
+    expect(services.finalizeReport).not.toHaveBeenCalled();
+    expect(services.releaseReport).not.toHaveBeenCalled();
+  });
+
+  it("delivers the conclusion when a scheduled alert's chart viewer is unavailable", async () => {
+    vi.stubEnv("TELEGRAM_ALLOWED_USER_IDS", "456");
+    vi.stubEnv("TELEGRAM_BOT_TOKEN", "fixture-token");
+    vi.stubEnv("TELEGRAM_MINI_APP_ORIGIN", "");
+    const report = scheduledReport();
+    const owner = accessScopeForUser("telegram:456");
+    Object.assign(report.job, {
+      conversationChannel: "telegram",
+      conversationId: "456",
+      createdByUserId: owner.userId,
+      workspaceId: owner.workspaceId,
+    });
+    report.run.outcome = {
+      ...resultOutcome,
+      telegramLayout: "markdown-bubbles",
+      artifacts: [{ id: "00000000-0000-4000-8000-000000000099" }],
+    };
+    services.claimReports.mockResolvedValue(report);
+    const send = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(
+        Response.json({ ok: true, result: { message_id: 12 } })
+      );
+    vi.stubGlobal("fetch", send);
+
+    await dispatchScheduledReport({ to: vi.fn<ScheduleToFn>() }, report.run.id);
+
+    expect(send).toHaveBeenCalledTimes(1);
+    await expect(
+      new Response(send.mock.calls[0]?.[1]?.body).json()
+    ).resolves.toEqual({
+      chat_id: "456",
+      text: resultOutcome.summary,
+      link_preview_options: { is_disabled: true },
+    });
+    expect(services.finalizeReport).toHaveBeenCalledWith(
+      report.run.id,
+      report.run.reportLeaseToken,
+      "delivered",
+      undefined
+    );
+  });
+
+  it("dispatches a due worker using its redeemed private chat ID", async () => {
+    vi.stubEnv("TELEGRAM_ALLOWED_USER_IDS", "123");
+    const claim = scheduledClaim();
+    Object.assign(claim.job, {
+      conversationChannel: "telegram",
+      conversationId: "456",
+      createdByUserId: "telegram:456",
+      workspaceId: accessScopeForUser("telegram:456").workspaceId,
+    });
+    services.claimRuns.mockResolvedValue([claim]);
+    services.materialize.mockResolvedValue([]);
+    services.listReports.mockResolvedValue([]);
+    services.setSession.mockResolvedValue(true);
+    const send = vi
+      .fn<ReturnType<ScheduleToFn>["send"]>()
+      .mockResolvedValue(acceptedDelivery());
+    await runSchedule(vi.fn<ScheduleToFn>(() => ({ send })));
+    expect(send.mock.calls[0]?.[1].auth).toMatchObject({
+      principalId: "telegram:456",
+      attributes: {
+        conversationChannel: "telegram",
+        conversationId: "456",
+        workspaceId: claim.job.workspaceId,
+      },
+    });
+  });
+
+  it.each([
+    ["123", "123", "123", 200, "delivered"],
+    ["456", "456", "123", 200, "delivered"],
+    ["123", "456", "123,456", 200, "suppressed"],
+    ["123", "123", "456", 200, "suppressed"],
+    ["123", "123", "123", 503, "retry"],
+  ] as const)(
+    "routes chat %s for owner %s invited %s after HTTP %s as %s",
+    async (chatId, ownerId, invitations, status, expected) => {
+      vi.stubEnv("TELEGRAM_ALLOWED_USER_IDS", invitations);
+      vi.stubEnv("TELEGRAM_BOT_TOKEN", "fixture-token");
+      const send = vi.fn<typeof fetch>().mockResolvedValue(
+        Response.json(
+          {
+            ok: status === 200,
+            ...(status === 200 && { result: { message_id: 12 } }),
+          },
+          { status }
+        )
+      );
+      vi.stubGlobal("fetch", send);
+      const report = scheduledReport();
+      Object.assign(report.job, {
+        conversationChannel: "telegram",
+        conversationId: chatId,
+        createdByUserId: `telegram:${ownerId}`,
+        workspaceId: accessScopeForUser(`telegram:${ownerId}`).workspaceId,
+      });
+      services.listReports.mockResolvedValue([
+        { conversationChannel: "telegram", runId: report.run.id },
+      ]);
+      services.materialize.mockResolvedValue([]);
+      services.claimRuns.mockResolvedValue([]);
+      services.claimReports.mockResolvedValue(report);
+      await runSchedule(vi.fn<ScheduleToFn>());
+      const bodies = await Promise.all(
+        send.mock.calls.map(([, request]) => new Response(request?.body).json())
+      );
+      expect(bodies).toEqual(
+        expected === "suppressed"
+          ? []
+          : [
+              {
+                chat_id: chatId,
+                text: resultOutcome.summary,
+                link_preview_options: { is_disabled: true },
+              },
+            ]
+      );
+      expect(services.releaseReport.mock.calls).toEqual(
+        expected === "retry"
+          ? [
+              [
+                report.run.id,
+                report.run.reportLeaseToken,
+                "Telegram report delivery failed (HTTP 503).",
+              ],
+            ]
+          : []
+      );
+      expect(
+        services.finalizeReport.mock.calls.map((args) => args.slice(0, 3))
+      ).toEqual(
+        expected === "retry"
+          ? []
+          : [[report.run.id, report.run.reportLeaseToken, expected]]
+      );
+    }
+  );
 
   it("routes Linq reports to the stored conversation", async () => {
     const report = scheduledReport();
@@ -262,7 +486,7 @@ describe("scheduled report delivery", () => {
 });
 
 async function runSchedule(to: ScheduleToFn) {
-  let task: Promise<unknown> | undefined;
+  const tasks: Promise<unknown>[] = [];
   const args: ScheduleHandlerArgs = {
     appAuth: {
       attributes: {},
@@ -272,11 +496,11 @@ async function runSchedule(to: ScheduleToFn) {
     },
     to,
     waitUntil(backgroundTask) {
-      task = backgroundTask;
+      tasks.push(backgroundTask);
     },
   };
   dynamicSchedule.run(args);
-  await task;
+  await Promise.all(tasks);
 }
 
 const resultOutcome = {
@@ -324,6 +548,8 @@ function scheduledClaim(): Awaited<
       nextRunAt: new Date("2026-09-03T13:00:00.000Z"),
       prompt: "Watch the price.",
       replyAnchorMessageId: null,
+      telegramTopicId: null,
+      telegramOriginSessionId: null,
       revision: 0,
       status: "active",
       timing: {
@@ -349,6 +575,8 @@ function scheduledClaim(): Awaited<
       outcome: null,
       reportStatus: "not_ready",
       reportSequence: 0,
+      telegramReportPartsSent: 0,
+      telegramReportPartInFlight: false,
       reportLeaseExpiresAt: null,
       reportLeaseToken: null,
       retryAt: null,

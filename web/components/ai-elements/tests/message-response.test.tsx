@@ -30,6 +30,20 @@ describe("message response rendering", () => {
     });
   });
 
+  it("keeps numerical ranges visible alongside intentional strikethrough", () => {
+    const markup = renderToStaticMarkup(
+      createElement(
+        MessageResponse,
+        null,
+        "Margins moved from 74.8~74.9% to **71.0~72.0%**. ~~Corrected~~"
+      )
+    );
+
+    expect(markup).toContain("74.8~74.9%");
+    expect(markup).toContain("71.0~72.0%");
+    expect(markup.match(/<del>/g)).toHaveLength(1);
+  });
+
   it("renders only authenticated artifact images inline", () => {
     const artifactMarkup = renderToStaticMarkup(
       createElement(ArtifactMessageImage, {

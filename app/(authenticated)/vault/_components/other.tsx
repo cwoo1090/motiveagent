@@ -2,12 +2,30 @@
 
 import type { VaultItem } from "@shared/vault/schema";
 import { VaultItemList } from "./section";
+import { useRouter } from "next/navigation";
+import { useVaultSetup } from "./setup";
+import { ApiKeyForm } from "@web/components/vault/api-key";
 
 export function VaultOtherItems({
   items,
 }: {
   readonly items: readonly VaultItem[];
 }) {
+  const setup = useVaultSetup();
+  const router = useRouter();
+  if (setup?.kind === "token")
+    return (
+      <section className="space-y-3">
+        <h2 className="type-section-title">API 키 등록</h2>
+        <ApiKeyForm
+          service={setup.label}
+          onSaved={() => {
+            router.replace("/vault");
+            router.refresh();
+          }}
+        />
+      </section>
+    );
   if (items.length === 0) return null;
 
   return (

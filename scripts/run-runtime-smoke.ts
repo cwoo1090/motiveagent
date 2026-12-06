@@ -62,7 +62,11 @@ try {
       compilerOptions: {
         paths: {
           "@agent/*": [join(root, "agent/*")],
+          "@db": [join(root, "db/index.ts")],
+          "@db/*": [join(root, "db/*")],
+          "@shared/environment": [join(root, "shared/environment/env.ts")],
           "@shared/*": [join(root, "shared/*")],
+          "server-only": [join(root, "tests/helpers/server-only.ts")],
         },
       },
     })

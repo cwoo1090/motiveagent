@@ -1,86 +1,15 @@
 import { defineDynamic, defineTool, type ToolContext } from "eve/tools";
+import { noReply } from "eve/tools/no_reply";
 import { z } from "zod";
 import { resolveModeValue } from "@agent/lib/mode";
+import { onDemandInChat } from "@agent/lib/chat-tools";
 import { scheduledReportIdentity } from "@agent/lib/schedules/identity";
 import { postScheduledRunRoute } from "@agent/lib/schedules/request";
+import { scheduleOwner } from "@agent/lib/schedules/tools";
 import {
-  scheduleListSummary,
-  scheduleOwner,
-  scheduleReplyAnchor,
-  scheduleSummary,
-} from "@agent/lib/schedules/tools";
-import { scheduleTimingSchema } from "@shared/schedules/timing";
-import {
-  createScheduledAgentJob,
   getScheduledAgentRunInput,
   getScheduledAgentRunInputForReport,
-  listScheduledAgentJobs,
-  updateScheduledAgentJob,
 } from "@db/services/scheduled-agent-jobs";
-
-export const createSchedule = defineTool({
-  description:
-    "Create a one-time, fixed-interval, or timezone-aware calendar job for this conversation. Use calendar timing for human wall-clock recurrence so it remains stable across daylight saving time. Summarize the exact requested work in prompt.",
-  inputSchema: z.object({
-    missedRunPolicy: z.enum(["run_latest", "catch_up"]).default("run_latest"),
-    prompt: z.string().trim().min(1).max(8_000),
-    timing: scheduleTimingSchema,
-  }),
-  async execute(input, context) {
-    const owner = scheduleOwner(context);
-    return scheduleSummary(
-      await createScheduledAgentJob(owner.scope, {
-        ...owner.conversation,
-        missedRunPolicy: input.missedRunPolicy,
-        prompt: input.prompt,
-        replyAnchorMessageId: scheduleReplyAnchor(context),
-        timing: input.timing,
-      })
-    );
-  },
-});
-
-export const listSchedules = defineTool({
-  description:
-    "List the authenticated user's one-time and recurring jobs for this conversation. Use this before changing a schedule when the target is ambiguous.",
-  inputSchema: z.object({}),
-  async execute(_input, context) {
-    const owner = scheduleOwner(context);
-    return (await listScheduledAgentJobs(owner.scope, owner.conversation)).map(
-      scheduleListSummary
-    );
-  },
-});
-
-const updateScheduleInputSchema = z
-  .object({
-    id: z.uuid(),
-    prompt: z.string().trim().min(1).max(8_000).optional(),
-    status: z.enum(["active", "paused", "deleted"]).optional(),
-    timing: scheduleTimingSchema.optional(),
-  })
-  .refine(
-    ({ prompt, status, timing }) =>
-      prompt !== undefined || status !== undefined || timing !== undefined,
-    { message: "Provide at least one schedule change." }
-  );
-
-export const updateSchedule = defineTool({
-  description:
-    "Update, pause, resume, or delete one of the authenticated user's scheduled jobs. Set status paused or active to pause or resume it. List schedules first when the target is ambiguous.",
-  inputSchema: updateScheduleInputSchema,
-  async execute({ id, ...patch }, context) {
-    const owner = scheduleOwner(context);
-    const job = await updateScheduledAgentJob(
-      owner.scope,
-      owner.conversation,
-      id,
-      patch
-    );
-    if (!job) throw new Error("Schedule not found.");
-    return scheduleSummary(job);
-  },
-});
 
 export const answerSchedule = defineTool({
   description:
@@ -116,21 +45,20 @@ export const answerSchedule = defineTool({
 export default defineDynamic((context) =>
   resolveModeValue(context, {
     interactive: {
-      "schedules-answer": answerSchedule,
-      "schedules-create": createSchedule,
-      "schedules-list": listSchedules,
-      "schedules-update": updateSchedule,
+      "schedules-answer": onDemandInChat(context, answerSchedule),
     },
+    "scheduled-worker": { no_reply: noReply },
     "scheduled-report": { "schedules-answer": answerSchedule },
   })
 );
 
 async function pendingScheduledRun(context: ToolContext, runId: string) {
+  function ownerInput() {
+    const owner = scheduleOwner(context);
+    return getScheduledAgentRunInput(owner.scope, owner.conversation, runId);
+  }
   const resolvePending = resolveModeValue(context, {
-    interactive: () => {
-      const owner = scheduleOwner(context);
-      return getScheduledAgentRunInput(owner.scope, owner.conversation, runId);
-    },
+    interactive: ownerInput,
     "scheduled-report": () => {
       const report = scheduledReportIdentity(context.session.auth);
       if (!report || report.runId !== runId) {

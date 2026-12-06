@@ -42,6 +42,99 @@ describe("chat usage", () => {
     ).toEqual({ costUsd: null, inputTokens: 2000, outputTokens: 500 });
   });
 
+  it("counts search usage once, reads historical results as unpriced, and ignores other tool output", () => {
+    const model = usageRecorded("run-1", 400, 60, 0.02);
+    const { meta, scope } = model;
+    const request: SessionStreamEvent = {
+      type: "call.requested",
+      meta,
+      scope,
+      data: {
+        callId: "call-search",
+        owner: { runId: "run-1" },
+        capability: { kind: "tool", name: "openrouter_web_search" },
+      },
+    };
+    const result: SessionStreamEvent = {
+      type: "call.settled",
+      meta,
+      scope,
+      data: {
+        callId: "call-search",
+        outcome: "completed",
+        output: {
+          searchUsage: {
+            responseId: "gen-search",
+            inputTokens: 100,
+            outputTokens: 5,
+            costUsd: 0.01,
+          },
+        },
+      },
+    };
+    expect(summarizeChatUsage([model, request, result, result])).toEqual({
+      inputTokens: 500,
+      outputTokens: 65,
+      costUsd: 0.03,
+    });
+    const direct: SessionStreamEvent = {
+      ...request,
+      data: {
+        ...request.data,
+        callId: "call-exa",
+        capability: { kind: "tool", name: "exa_search" },
+      },
+    };
+    const fee: SessionStreamEvent = {
+      ...result,
+      data: {
+        ...result.data,
+        callId: "call-exa",
+        output: {
+          searchUsage: { inputTokens: 0, outputTokens: 0, costUsd: 0.007 },
+        },
+      },
+    };
+    const mixed = summarizeChatUsage([
+      model,
+      request,
+      result,
+      direct,
+      fee,
+      fee,
+    ]);
+    expect(mixed.inputTokens).toBe(500);
+    expect(mixed.outputTokens).toBe(65);
+    expect(mixed.costUsd).toBeCloseTo(0.037, 8);
+    expect(summarizeChatUsage([model, result])).toEqual({
+      inputTokens: 400,
+      outputTokens: 60,
+      costUsd: 0.02,
+    });
+    expect(
+      summarizeChatUsage([
+        model,
+        request,
+        {
+          ...result,
+          data: { ...result.data, output: { status: "completed" } },
+        },
+      ])
+    ).toEqual({ inputTokens: 400, outputTokens: 60, costUsd: null });
+    const delegated = usageRecorded("run-1", 100, 5, 0.01);
+    expect(
+      summarizeChatUsage([
+        model,
+        request,
+        result,
+        {
+          ...delegated,
+          data: { ...delegated.data, owner: { callId: "call-search" } },
+        },
+      ])
+    ).toEqual({ inputTokens: 500, outputTokens: 65, costUsd: 0.03 });
+  });
+
   it("combines persisted chat summaries for the global view", () => {
     expect(
       combineChatUsage([
@@ -66,7 +159,7 @@ function usageRecorded(
   inputTokens: number,
   outputTokens: number,
   costUsd?: number
-): SessionStreamEvent {
+): Extract<SessionStreamEvent, { type: "usage.recorded" }> {
   return {
     data: {
       kind: "model",

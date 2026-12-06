@@ -68,10 +68,12 @@ export function ActivityCard({
         </div>
 
         <section className="mt-4 border-t pt-4">
-          <h2 className="type-caption text-muted-foreground">Tasks</h2>
+          <h2 className="type-caption text-muted-foreground">
+            Subagent sessions
+          </h2>
           {sessions.length === 0 ? (
             <p className="type-supporting-body mt-2 text-muted-foreground">
-              No tasks yet
+              No subagent sessions yet
             </p>
           ) : (
             <>

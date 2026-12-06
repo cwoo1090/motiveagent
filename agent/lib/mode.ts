@@ -1,7 +1,8 @@
 import type { DynamicContext } from "eve";
 import { defineInstructions } from "eve/instructions";
+import { readComparisonScope } from "./comparison-scope";
 
-interface AgentModeContext {
+export interface AgentModeContext {
   readonly session: {
     readonly auth: Pick<
       DynamicContext["session"]["auth"],
@@ -11,14 +12,27 @@ interface AgentModeContext {
 }
 
 function agentMode(authenticator: string | undefined) {
+  if (authenticator === "chat-task-worker") return "chat-task-worker" as const;
   if (authenticator === "scheduled-worker") return "scheduled-worker" as const;
   if (authenticator === "scheduled-result") return "scheduled-report" as const;
   return "interactive" as const;
 }
 
-type AgentMode = ReturnType<typeof agentMode>;
+type AgentMode = ReturnType<typeof sessionAgentMode>;
+
+export function isSourceComparison({ session }: AgentModeContext) {
+  const caller = session.auth.current ?? session.auth.initiator;
+  return (
+    caller?.authenticator === "chat-task-worker" &&
+    (caller.attributes.sourceComparison === "true" ||
+      Boolean(readComparisonScope({ session })))
+  );
+}
 
 function sessionAgentMode(auth: AgentModeContext["session"]["auth"]) {
+  if (auth.initiator?.authenticator === "chat-task-worker") {
+    return "chat-task-worker" as const;
+  }
   if (auth.initiator?.authenticator === "scheduled-worker") {
     return "scheduled-worker" as const;
   }

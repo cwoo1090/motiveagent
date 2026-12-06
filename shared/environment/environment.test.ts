@@ -31,6 +31,21 @@ describe("environment", () => {
     expect(env).toMatchObject(requiredEnvironment);
   });
 
+  it.each([
+    ["", "google/gemini-2.5-flash"],
+    [
+      "openrouter/google/gemini-4-hydrogen",
+      "openrouter/google/gemini-4-hydrogen",
+    ],
+  ])(
+    "selects the deployment chat model for unconfigured workspaces",
+    async (configured, expected) => {
+      vi.stubEnv("DEFAULT_GATEWAY_MODEL", configured);
+      const { env } = await import("@shared/environment");
+      expect(env.DEFAULT_GATEWAY_MODEL).toBe(expected);
+    }
+  );
+
   it("provides the Google connector default without enabling Linq", async () => {
     vi.stubEnv("GOOGLE_CONNECTOR_UID", "");
 
@@ -163,6 +178,21 @@ describe("environment", () => {
     expect(env.LINQ_CONNECTOR).toBe("linq/open-instinct");
     expect(env.LINQ_PHONE_NUMBER).toBeUndefined();
   });
+
+  it.each([
+    "http://charts.example",
+    "https://user@charts.example",
+    "https://charts.example/other",
+    "https://charts.example/?symbol=other",
+    "https://charts.example/#chart",
+  ])(
+    "only validates a paused pilot origin %s when the pilot reads it",
+    async (value) => {
+      vi.stubEnv("TELEGRAM_MINI_APP_ORIGIN", value);
+      const { readTelegramPilotEnv } = await import("@shared/environment");
+      expect(readTelegramPilotEnv).toThrow("Invalid environment variables");
+    }
+  );
 
   it("accepts Vercel OIDC Blob storage without a static token", async () => {
     vi.stubEnv("BLOB_READ_WRITE_TOKEN", "");

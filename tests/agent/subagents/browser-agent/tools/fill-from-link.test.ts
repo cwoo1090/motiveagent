@@ -8,6 +8,10 @@ import fillFromLink from "@agent/subagents/browser-agent/tools/fill_from_link";
 import { linkAuth } from "@agent/lib/link-auth";
 import { toolContextFor } from "@tests/helpers/tool-context";
 
+vi.mock(import("@agent/subagents/browser-agent/lib/dialog/repetition"), () => ({
+  checkBrowserDialog: async () => undefined,
+}));
+
 const fetchMock = vi.fn<typeof fetch>();
 const scope = { userId: "user-1", workspaceId: "workspace-1" };
 const input = {

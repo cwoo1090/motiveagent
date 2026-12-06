@@ -4,10 +4,11 @@ import {
   type MemoryTurnStartedContext,
   type MemoryToolsContext,
 } from "eve/memory";
+import { fileMemory, inMemory } from "eve/memory/file";
 import { describe, expect, it } from "vitest";
 import personalInfoMemory from "@agent/memory/personal_info";
 import {
-  preserveProfileMemoryCancellation,
+  configureProfileMemoryProvider,
   resolveProfileMemoryBackend,
   resolveProfileMemoryScope,
 } from "@agent/lib/profile-memory";
@@ -57,17 +58,18 @@ describe("profile memory", () => {
     ).toEqual({ kind: "automatic" });
   });
 
-  it("shares the canonical workspace across verified authenticators", () => {
+  it("keeps legacy profile storage off WebChat while preserving Linq's scope", () => {
     const workspaceId = derivedWorkspaceId;
     expect(
       resolveProfileMemoryScope(
         memoryContext(userPrincipal("authjs", workspaceId))
       )
-    ).toBe(workspaceId);
+    ).toBeNull();
     expect(
-      resolveProfileMemoryScope(
-        memoryContext(userPrincipal("linq-message", workspaceId))
-      )
+      resolveProfileMemoryScope({
+        ...memoryContext(userPrincipal("linq-message", workspaceId)),
+        channel: { kind: "channel:linq", metadata: {} },
+      })
     ).toBe(workspaceId);
   });
 
@@ -102,13 +104,22 @@ describe("profile memory", () => {
     ).toBe(derivedWorkspaceId);
   });
 
-  it("omits user memory from scheduled reporting turns", () => {
+  it("omits private memory from delivery-only scheduled reports", () => {
     const context = memoryContext(
       userPrincipal("scheduled-result", derivedWorkspaceId)
     );
-
     expect(resolveProfileMemoryScope(context)).toBeNull();
     expect(personalInfoMemory.scope(context)).toBeNull();
+  });
+
+  it("uses the authenticated Telegram user's own workspace for memory", () => {
+    const scope = accessScopeForUser("telegram:123");
+    const context = memoryContext({
+      ...userPrincipal("telegram", scope.workspaceId),
+      principalId: scope.userId,
+    });
+    expect(resolveProfileMemoryScope(context)).toBeNull();
+    expect(personalInfoMemory.scope(context)).toBe(scope.workspaceId);
   });
 
   it("offers profile updates only during interactive turns", async () => {
@@ -123,6 +134,59 @@ describe("profile memory", () => {
     expect(scheduledTools).toBeNull();
   });
 
+  it("retains Linq's saved profile and never mounts it for a WebChat research task", async () => {
+    const provider = configureProfileMemoryProvider(
+      fileMemory({ backend: inMemory() })
+    );
+    const chat = {
+      ...memoryOperationContext(new AbortController().signal),
+      channel: { kind: "channel:linq" as const, metadata: {} },
+    };
+    const chatTools = await provider.tools(chat);
+    const save = chatTools?.save_memory;
+    expect(chatTools?.remove_memory).toBeDefined();
+    if (!save) throw new Error("Expected the interactive profile save tool.");
+    const preference = "Compare reported earnings on a GAAP basis.";
+    await save.execute(
+      { text: preference },
+      {
+        ...chat,
+        callId: "save-preference",
+        toolName: "profile__save_memory",
+        async getToken() {
+          throw new Error("Token access is outside this test.");
+        },
+        requireAuth() {
+          throw new Error("Auth access is outside this test.");
+        },
+        to() {
+          throw new Error("Cross-channel delivery is outside this test.");
+        },
+      }
+    );
+
+    const worker = {
+      ...chat,
+      session: {
+        ...chat.session,
+        id: "research-session",
+        auth: {
+          current: userPrincipal("chat-task-worker", "personal:workspace"),
+          initiator: null,
+        },
+      },
+    };
+    expect(
+      resolveProfileMemoryScope({
+        ...worker,
+        channel: { kind: "channel:chat-task", metadata: {} },
+      })
+    ).toBeNull();
+    expect(await provider.tools(worker)).toBeNull();
+    const recall = await provider.recall["turn.started"](chat);
+    expect(recall?.messages[0]?.content).toContain(preference);
+  });
+
   it("preserves the turn cancellation reason when recall loses it", async () => {
     const blobAbort = new DOMException(
       "This operation was aborted",
@@ -133,7 +197,7 @@ describe("profile memory", () => {
     });
     const controller = new AbortController();
     controller.abort(cancellation);
-    const provider = preserveProfileMemoryCancellation(
+    const provider = configureProfileMemoryProvider(
       defineMemoryProvider({
         recall: {
           async "turn.started"() {
@@ -153,7 +217,7 @@ describe("profile memory", () => {
       "This operation was aborted",
       "AbortError"
     );
-    const provider = preserveProfileMemoryCancellation(
+    const provider = configureProfileMemoryProvider(
       defineMemoryProvider({
         recall: {
           async "turn.started"() {

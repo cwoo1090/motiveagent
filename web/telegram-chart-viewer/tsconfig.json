@@ -1,0 +1,5 @@
+{
+  "extends": "../../tsconfig.json",
+  "compilerOptions": { "checkJs": true, "incremental": false, "plugins": [] },
+  "include": ["./*.js", "./*.d.ts"]
+}

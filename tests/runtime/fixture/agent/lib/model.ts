@@ -1,11 +1,12 @@
 import { MockLanguageModelV4 } from "ai/test";
+import { setTimeout } from "node:timers/promises";
 
 export function fixtureModel(worker: boolean) {
   return new MockLanguageModelV4({
     // A catalog identity supplies context-window metadata; calls stay in this mock.
     provider: "openai",
     modelId: "gpt-5.4-mini",
-    async doStream({ prompt, tools }) {
+    async doStream({ abortSignal, prompt, tools, toolChoice }) {
       const userIndex = prompt.findLastIndex(
         (message) => message.role === "user"
       );
@@ -21,6 +22,7 @@ export function fixtureModel(worker: boolean) {
         .some((message) => message.role === "tool");
       let toolName: string | undefined;
       let input = "{}";
+      let reply = "Fixture turn settled.";
       const instructions = prompt
         .filter((message) => message.role === "system")
         .map((message) => message.content)
@@ -30,7 +32,23 @@ export function fixtureModel(worker: boolean) {
           "Production instructions reference an unavailable completion tool."
         );
       }
-      if (worker) {
+      if (!worker && text.includes("Add the US market")) {
+        const hasFirstRequest = prompt.some(
+          (message) =>
+            message.role === "user" &&
+            message.content.some(
+              (part) =>
+                part.type === "text" &&
+                part.text.includes("Summarize the Korean market")
+            )
+        );
+        reply = hasFirstRequest
+          ? "Korea and US in one answer."
+          : "Original request is missing.";
+      } else if (!worker && text === "Summarize the Korean market") {
+        await setTimeout(5_000, undefined, { signal: abortSignal });
+        reply = "Korea only.";
+      } else if (worker) {
         if (!instructions.includes("structured completion tool Eve supplies")) {
           throw new Error(
             "The runtime fixture must exercise the production completion instructions."
@@ -46,12 +64,53 @@ export function fixtureModel(worker: boolean) {
             message: "Verified fixture outcome",
             images: [],
           });
+        if (text.includes("Task: Recover the browser result")) {
+          if (
+            tools?.length !== 1 ||
+            tools[0]?.name !== "eve__reply" ||
+            toolChoice?.type !== "auto"
+          )
+            throw new Error(
+              "Expected automatic selection with only the result submission tool."
+            );
+          toolName = "eve__reply";
+          input = JSON.stringify({
+            status: "failure",
+            message: "Insufficient fixture evidence",
+            images: [],
+          });
+        } else if (toolChoice?.type !== "auto") {
+          throw new Error(
+            "The Ember provider only supports automatic tool selection."
+          );
+        }
+        if (text.includes("Return an incomplete fixture result")) {
+          toolName = undefined;
+          reply = "Incomplete fixture text.";
+        }
+        if (text.includes("Return the fixture result as text")) {
+          toolName = undefined;
+          reply = JSON.stringify({
+            status: "success",
+            message: "Verified text completion",
+            images: [],
+          });
+        }
+      } else if (
+        !returned &&
+        ["Solo chart", "Parallel charts"].includes(text)
+      ) {
+        toolName = "chart_receipt_fixture";
       } else if (!returned && /^(Start|Wait|Resume:)/u.test(text)) {
         toolName = "run_browser";
         const assignment = {
           message: text.startsWith("Wait")
             ? "Wait for cancellation"
-            : "Complete the fixture",
+            : text === "Start with final JSON"
+              ? "Return the fixture result as text"
+              : text === "Start recovery"
+                ? "Return an incomplete fixture result"
+                : "Complete the fixture",
         };
         input = JSON.stringify(
           text.startsWith("Resume:")
@@ -69,19 +128,26 @@ export function fixtureModel(worker: boolean) {
       >["stream"] = new ReadableStream({
         start(controller) {
           controller.enqueue({ type: "stream-start", warnings: [] });
-          if (toolName)
+          if (toolName) {
+            if (text === "Parallel charts")
+              controller.enqueue({
+                type: "tool-call",
+                toolCallId: "parallel-chart",
+                toolName,
+                input,
+              });
             controller.enqueue({
               type: "tool-call",
               toolCallId: `fixture-${String(prompt.length)}`,
               toolName,
               input,
             });
-          else {
+          } else {
             controller.enqueue({ type: "text-start", id: "reply" });
             controller.enqueue({
               type: "text-delta",
               id: "reply",
-              delta: "Fixture turn settled.",
+              delta: reply,
             });
             controller.enqueue({ type: "text-end", id: "reply" });
           }

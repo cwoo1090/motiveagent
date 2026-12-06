@@ -16,9 +16,14 @@ export default {
     "db/schema/index.ts",
     "evals/**/*.eval.ts",
     "evals/evals.config.ts",
+    // The isolated eval supervisor spawns this helper with tsx.
+    "scripts/seed-agent-eval-model.ts",
+    "scripts/dev-personal-memory.ts",
     "taze.config.ts",
     "tests/runtime/fixture/agent/**/*.ts",
     "tests/runtime/fixture/evals/**/*.ts",
+    // Served directly by the read-only chart viewer.
+    "web/telegram-chart-viewer/bootstrap.js",
   ],
   ignoreDependencies: [
     // Imported through the owning Tailwind stylesheet rather than TypeScript.

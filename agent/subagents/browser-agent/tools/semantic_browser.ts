@@ -1,8 +1,10 @@
-import {
-  loop,
-  type BrowserActResult,
-  type LoopToolExecutionResult,
-  type LoopToolSpec,
+import { dialogReview } from "../lib/dialog/review";
+import { z } from "zod";
+import type {
+  loop as browserLoop,
+  BrowserActResult,
+  LoopToolExecutionResult,
+  LoopToolSpec,
 } from "@onkernel/browser-loop";
 import {
   defineDynamic,
@@ -10,28 +12,63 @@ import {
   toolOutput,
   toolOutputPart,
 } from "eve/tools";
-import { requireWorkerScope } from "@agent/subagents/browser-agent/lib/access";
+import {
+  isPublicResearchWorker,
+  publicBrowserUrl,
+  requireWorkerScope,
+} from "@agent/subagents/browser-agent/lib/access";
 import { requireOwnedBrowserSession } from "@agent/subagents/browser-agent/lib/owned-browser";
 import { executeBrowserLoopTool, modelText } from "../lib/semantic-loop";
 
 /* oxlint-disable anti-slop/no-known-value-widening, anti-slop/no-runtime-typeof, anti-slop/no-unknown-parameters, anti-slop/no-unsafe-dictionary-type -- Browser Loop supplies runtime-selected JSON Schemas and JSON inputs, so this adapter must preserve its dynamic vendor boundary. */
 
-const allSpecs = [
-  loop.tools.browser.snapshot(),
-  loop.tools.browser.text(),
-  loop.tools.browser.find(),
-  loop.tools.browser.waitFor(),
-  loop.tools.browser.act(),
-  loop.tools.playwright(),
-];
-const specsByName = new Map(allSpecs.map((spec) => [spec.name, spec]));
+function browserSpecs(loop: typeof browserLoop) {
+  const observationSpecs = [
+    loop.tools.browser.snapshot(),
+    loop.tools.browser.text(),
+    loop.tools.browser.find(),
+    loop.tools.browser.waitFor(),
+  ];
+  const publicResearchSpecs = [
+    ...observationSpecs,
+    loop.tools.browser.navigate(),
+    loop.tools.browser.scroll(),
+  ];
+  const allSpecs = [
+    ...observationSpecs,
+    loop.tools.browser.act(),
+    loop.tools.playwright(),
+  ];
+  const specsByName = new Map(
+    [...allSpecs, ...publicResearchSpecs].map((spec) => [spec.name, spec])
+  );
+  return { publicResearchSpecs, allSpecs, specsByName };
+}
+
+// The root workflow shares this bundle with the worker; initialize its vendor
+// runtime only when the browser worker actually resolves or executes tools.
+let specs: ReturnType<typeof browserSpecs> | undefined;
+async function loadBrowserSpecs() {
+  return (specs ??= browserSpecs(
+    (await import("@onkernel/browser-loop")).loop
+  ));
+}
+
+const dialogReviewJsonSchema = z
+  .record(z.string(), z.json())
+  .parse(z.toJSONSchema(dialogReview));
+
 const relaxedBrowserActTimeoutMs = 8_000;
 const relaxedBrowserActSnapshotCharacters = 4_000;
 const relaxedBrowserActOutputCharacters = 6_000;
 
-export default defineDynamic(() => {
+export default defineDynamic(async (context) => {
+  const { publicResearchSpecs, allSpecs } = await loadBrowserSpecs();
+  const selected = isPublicResearchWorker(context)
+    ? publicResearchSpecs
+    : allSpecs;
   return Object.fromEntries(
-    allSpecs.map((spec) => [
+    selected.map((spec) => [
       spec.name,
       defineTool({
         description: toolDescription(spec),
@@ -50,19 +87,37 @@ async function executeSemanticTool(
     toolName: string;
   }
 ) {
+  const { specsByName, publicResearchSpecs } = await loadBrowserSpecs();
   const spec = specsByName.get(context.toolName);
   if (!spec) {
     throw new Error(`Unknown Browser Loop tool: ${context.toolName}`);
   }
 
-  const scope = await requireWorkerScope(context);
-  const { sessionId, toolInput } = splitSessionInput(input);
-  await requireOwnedBrowserSession(scope, sessionId);
+  const publicResearch = isPublicResearchWorker(context);
+  const researchTool = publicResearchSpecs.some(
+    (candidate) => candidate.name === spec.name
+  );
+  const scope = await requireWorkerScope(context, {
+    allowPublicResearch: researchTool,
+  });
+  const { sessionId, toolInput, review } = splitSessionInput(input);
+  if (publicResearch && spec.name === "browser_navigate") {
+    publicBrowserUrl.parse(toolInput.url);
+  }
+  await requireOwnedBrowserSession(
+    scope,
+    sessionId,
+    publicResearch ? context.session.id : undefined
+  );
   return executeBrowserLoopTool(
     sessionId,
     spec,
     boundedToolInput(spec, toolInput),
-    context.abortSignal
+    context.abortSignal,
+    spec.name === "browser_act" || spec.name === "playwright_execute"
+      ? context.session.turn.id
+      : undefined,
+    review
   );
 }
 
@@ -109,8 +164,12 @@ function splitSessionInput(input: Record<string, unknown>) {
   if (typeof sessionId !== "string" || sessionId.length === 0) {
     throw new Error("A browser session ID is required.");
   }
-  const { session_id: _sessionId, ...toolInput } = input;
-  return { sessionId, toolInput };
+  const { session_id: _sessionId, dialog_review, ...toolInput } = input;
+  return {
+    sessionId,
+    toolInput,
+    review: dialogReview.optional().parse(dialog_review),
+  };
 }
 
 function withSessionId(spec: LoopToolSpec) {
@@ -135,6 +194,10 @@ function withSessionId(spec: LoopToolSpec) {
         type: "string",
       },
       ...properties,
+      ...((spec.name === "browser_act" ||
+        spec.name === "playwright_execute") && {
+        dialog_review: dialogReviewJsonSchema,
+      }),
     },
     required: ["session_id", ...required],
     type: "object",

@@ -552,6 +552,8 @@ export type PromptInputProps = Omit<
   maxFileSize?: number;
   /** Keep a single-line draft and the footer controls on one row. */
   compact?: boolean;
+  /** Leave the draft editable until the submit handler confirms acceptance. */
+  retainUntilAccepted?: boolean;
   onError?: (err: {
     code: "max_files" | "max_file_size" | "accept";
     message: string;
@@ -571,6 +573,7 @@ export const PromptInput = ({
   maxFiles,
   maxFileSize,
   compact = false,
+  retainUntilAccepted = false,
   onError,
   onSubmit,
   children,
@@ -583,6 +586,7 @@ export const PromptInput = ({
   // Refs
   const inputRef = useRef<HTMLInputElement | null>(null);
   const formRef = useRef<HTMLFormElement | null>(null);
+  const submitting = useRef<(() => void) | null>(null);
 
   // ----- Local attachments (only used when no provider)
   const [items, setItems] = useState<(FileUIPart & { id: string })[]>([]);
@@ -766,11 +770,6 @@ export const PromptInput = ({
     ? controller.attachments.openFileDialog
     : openFileDialogLocal;
 
-  const clear = useCallback(() => {
-    clearAttachments();
-    clearReferencedSources();
-  }, [clearAttachments, clearReferencedSources]);
-
   // Let provider know about our hidden file input so external menus can call openFileDialog()
   useEffect(() => {
     if (!usingProvider) {
@@ -912,6 +911,7 @@ export const PromptInput = ({
   const handleSubmit = useCallback(
     async (event: SubmitEvent<HTMLFormElement>) => {
       event.preventDefault();
+      if (retainUntilAccepted && submitting.current) return;
 
       const form = event.currentTarget;
       const text = usingProvider
@@ -921,9 +921,13 @@ export const PromptInput = ({
             return z.string().catch("").parse(formData.get("message"));
           })();
 
-      // Reset form immediately after capturing text to avoid race condition
-      // where user input during async blob conversion would be lost
-      if (!usingProvider) {
+      const markEdited = () => {
+        if (submitting.current === markEdited) submitting.current = null;
+      };
+      if (retainUntilAccepted) {
+        submitting.current = markEdited;
+        form.addEventListener("input", markEdited, { once: true });
+      } else if (!usingProvider) {
         form.reset();
       }
 
@@ -943,31 +947,38 @@ export const PromptInput = ({
           })
         );
 
-        const result = onSubmit({ files: convertedFiles, text }, event);
-
-        // Handle both sync and async onSubmit
-        if (result instanceof Promise) {
-          try {
-            await result;
-            clear();
-            if (usingProvider) {
-              controller.textInput.clear();
-            }
-          } catch {
-            // Don't clear on error - user may want to retry
-          }
-        } else {
-          // Sync function completed without throwing, clear inputs
-          clear();
-          if (usingProvider) {
-            controller.textInput.clear();
-          }
+        await onSubmit({ files: convertedFiles, text }, event);
+        if (
+          retainUntilAccepted &&
+          submitting.current === markEdited &&
+          new FormData(form).get("message") === text
+        ) {
+          if (usingProvider) controller.textInput.clear();
+          else form.reset();
+        } else if (!retainUntilAccepted && usingProvider) {
+          controller.textInput.clear();
         }
+        for (const file of files) remove(file.id);
+        if (referencedSources.length)
+          setReferencedSources((current) =>
+            current.filter((source) => !referencedSources.includes(source))
+          );
       } catch {
-        // Don't clear on error - user may want to retry
+        // A rejected submission keeps its text and attachments for editing.
+      } finally {
+        form.removeEventListener("input", markEdited);
+        if (submitting.current === markEdited) submitting.current = null;
       }
     },
-    [usingProvider, controller, files, onSubmit, clear]
+    [
+      retainUntilAccepted,
+      usingProvider,
+      controller,
+      files,
+      referencedSources,
+      onSubmit,
+      remove,
+    ]
   );
 
   // Render with or without local provider

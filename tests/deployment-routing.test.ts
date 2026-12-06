@@ -2,8 +2,9 @@ import { readFileSync } from "node:fs";
 import { z } from "zod";
 import { expect, it } from "vitest";
 import scheduledRun from "@agent/channels/scheduled-run";
+import chatTask from "@agent/channels/chat-task";
 
-it("routes every scheduled callback to the generated Eve service in production", () => {
+it("routes authored work callbacks to the generated Eve service in production", () => {
   const config = z
     .object({
       routes: z.array(
@@ -17,8 +18,10 @@ it("routes every scheduled callback to the generated Eve service in production",
       ),
     })
     .parse(JSON.parse(readFileSync("vercel.json", "utf8")));
-  const callbackPaths = scheduledRun.routes.map((route) => route.path);
-  expect(callbackPaths).toHaveLength(2);
+  const callbackPaths = [...scheduledRun.routes, ...chatTask.routes].map(
+    (route) => route.path
+  );
+  expect(callbackPaths).toHaveLength(3);
   for (const path of callbackPaths) {
     const matched = config.routes.find((route) =>
       new RegExp(route.src).test(path)
@@ -32,6 +35,7 @@ it("routes every scheduled callback to the generated Eve service in production",
     "/chat",
     "/vault",
     "/internal/scheduled-run/other",
+    "/internal/chat-task/other",
   ]) {
     expect(
       config.routes.some((route) => new RegExp(route.src).test(path))

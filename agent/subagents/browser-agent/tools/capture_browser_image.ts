@@ -1,5 +1,6 @@
+import { readBoundedResponse } from "@shared/browser/image-bytes";
 import { createHash, randomUUID } from "node:crypto";
-import { del, put } from "@vercel/blob";
+import { temporaryBrowserImagePath } from "@shared/browser/temporary-image";
 import { defineTool, toolOutput } from "eve/tools";
 import { z } from "zod";
 import { requireWorkerScope } from "@agent/subagents/browser-agent/lib/access";
@@ -12,10 +13,8 @@ import {
 } from "@db/services/browser-images";
 import {
   browserImageArtifactReferenceSchema,
-  maximumBrowserImageBytes,
   sniffBrowserImageMediaType,
 } from "@shared/browser/artifact";
-import { env } from "@shared/environment";
 import { kernel } from "@agent/subagents/browser-agent/lib/kernel";
 
 const regionSchema = z.object({
@@ -55,7 +54,7 @@ type CaptureInput = z.infer<typeof inputSchema>;
 
 export default defineTool({
   description:
-    "Capture one durable, user-visible image from an owned browser. Use only when the assignment requests an image or one image materially improves the final result; never persist routine debugging screenshots. Supports viewport or region screenshots, full-page screenshots, rendered element screenshots, and original image resources selected from the current page. Original resource capture falls back to the rendered element when needed. Does not expose private Blob URLs or page credentials.",
+    "Capture one user-visible image stored temporarily in the originating browser from an owned browser. Use only when the assignment requests an image or one image materially improves the final result; never persist routine debugging screenshots. Supports viewport or region screenshots, full-page screenshots, rendered element screenshots, and original image resources selected from the current page. Original resource capture falls back to the rendered element when needed. Keep this browser open for delivery.",
   inputSchema,
   outputSchema,
   async execute(input, context) {
@@ -85,6 +84,7 @@ export default defineTool({
     const image = await persistCapturedImage(
       scope,
       reserved.reservation,
+      input.session_id,
       {
         bytes: captured.bytes,
         filename: safeBrowserImageFilename(input.label, mediaType),
@@ -286,6 +286,7 @@ function safeBrowserImageFilename(
 async function persistCapturedImage(
   scope: Awaited<ReturnType<typeof requireWorkerScope>>,
   reservation: BrowserImageArtifactReservation,
+  sessionId: string,
   input: {
     readonly bytes: Uint8Array;
     readonly filename: string;
@@ -297,72 +298,29 @@ async function persistCapturedImage(
   if (!mediaType)
     throw new Error("The captured resource is not a supported browser image.");
   const contentHash = createHash("sha256").update(input.bytes).digest("hex");
-  const storagePathname = `${reservation.storagePathname}/${contentHash}`;
-  if (!env.BLOB_STORE_ID && !env.BLOB_READ_WRITE_TOKEN) {
-    throw new Error("Browser image storage is not configured.");
-  }
-
-  await put(storagePathname, Buffer.from(input.bytes), {
-    access: "private",
-    abortSignal: signal,
-    addRandomSuffix: false,
-    allowOverwrite: true,
-    cacheControlMaxAge: 30 * 24 * 60 * 60,
-    contentType: mediaType,
-    maximumSizeInBytes: maximumBrowserImageBytes,
+  const storagePathname = temporaryBrowserImagePath(
+    reservation.id,
+    contentHash
+  );
+  await kernel.browsers.fs.writeFile(
+    sessionId,
+    input.bytes,
+    { path: storagePathname, mode: "0600" },
+    { signal }
+  );
+  const finalized = await finalizeBrowserImageArtifact(scope, reservation, {
+    byteSize: input.bytes.byteLength,
+    contentHash,
+    filename: input.filename,
+    mediaType,
+    sourceKind: input.sourceKind,
+    storagePathname,
   });
-  try {
-    const finalized = await finalizeBrowserImageArtifact(scope, reservation, {
-      byteSize: input.bytes.byteLength,
-      contentHash,
-      filename: input.filename,
-      mediaType,
-      sourceKind: input.sourceKind,
-      storagePathname,
-    });
-    if (finalized.storagePathname !== storagePathname) {
-      await del(storagePathname).catch(() => undefined);
-    }
-    return finalized.image;
-  } catch (error) {
-    await del(storagePathname).catch(() => undefined);
-    throw error;
-  }
-}
-
-async function readBoundedResponse(response: Response) {
-  const contentLength = Number(response.headers.get("content-length"));
-  if (
-    Number.isFinite(contentLength) &&
-    contentLength > maximumBrowserImageBytes
-  ) {
-    throw new Error("The browser image exceeds the maximum size.");
-  }
-  if (!response.body) throw new Error("The browser image response is empty.");
-  const reader = response.body.getReader();
-  const chunks: Uint8Array[] = [];
-  let total = 0;
-  try {
-    /* oxlint-disable eslint/no-await-in-loop -- A response body is an ordered stream and must be read and cancelled sequentially. */
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      total += value.byteLength;
-      if (total > maximumBrowserImageBytes) {
-        await reader.cancel();
-        throw new Error("The browser image exceeds the maximum size.");
-      }
-      chunks.push(value);
-    }
-    /* oxlint-enable eslint/no-await-in-loop */
-  } finally {
-    reader.releaseLock();
-  }
-  const bytes = new Uint8Array(total);
-  let offset = 0;
-  for (const chunk of chunks) {
-    bytes.set(chunk, offset);
-    offset += chunk.byteLength;
-  }
-  return bytes;
+  // If the DB reply was lost, another attempt may already reference this file.
+  // Remove it only when the manifest confirms a different capture won.
+  if (finalized.storagePathname !== storagePathname)
+    await kernel.browsers.fs
+      .deleteFile(sessionId, { path: storagePathname })
+      .catch(() => undefined);
+  return finalized.image;
 }

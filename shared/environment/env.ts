@@ -44,6 +44,18 @@ const betterAuthUrlSchema = requiredValue.refine(
   "BETTER_AUTH_URL must be an absolute URL"
 );
 
+function isHttpsOrigin(value: string) {
+  const url = URL.parse(value);
+  return (
+    url?.protocol === "https:" &&
+    !url.username &&
+    !url.password &&
+    url.pathname === "/" &&
+    !url.search &&
+    !url.hash
+  );
+}
+
 function optionalValueWithLocalDefault<T extends z.ZodType<string, string>>(
   schema: T,
   localDefault: z.util.NoUndefined<z.output<T>>
@@ -97,6 +109,77 @@ export const env = createEnv({
     NODE_ENV: z
       .enum(["development", "production", "test"])
       .default("production"),
+    OPENINSTINCT_AGENT_EVAL: z.enum(["0", "1"]).optional(),
+    MOTIVE_DEV_NOTES_SNAPSHOT_ID: z.preprocess(
+      (value) => (localDevelopment ? value : undefined),
+      z
+        .string()
+        .max(128)
+        .regex(/^[a-z0-9]+-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/iu)
+        .optional()
+    ),
+    MOTIVE_DART_RESEARCH: z.enum(["0", "1"]).optional(),
+    DART_API_KEY: z
+      .string()
+      .regex(/^[!-~]{40}$/u, "Invalid OpenDART API key format")
+      .optional(),
+    MOTIVE_MEMORY_DREAMING: z.enum(["0", "1"]).optional(),
+    MOTIVE_PROACTIVE_REVIEW: z.enum(["0", "1"]).optional(),
+    MOTIVE_WEBCHAT_PILOT_USER_ID: z
+      .string()
+      .regex(
+        /^better-auth:[^\s,]+$/u,
+        "Expected a single better-auth:<user-id>."
+      )
+      .optional(),
+    EVE_BASE_URL: z.url().optional(),
+    DEFAULT_GATEWAY_MODEL: requiredValue.default("google/gemini-2.5-flash"),
+    EXA_API_KEY: requiredValue.optional(),
+    SEC_EDGAR_USER_AGENT: z
+      .string()
+      .trim()
+      .max(200)
+      .regex(/^[\x20-\x7e]+ [^\s@]+@[^\s@]+\.[^\s@]+$/u)
+      .optional(),
+    MOTIVE_PRICE_WATCHES: z.literal("1").optional(),
+    MOTIVE_IR_FEEDS: z
+      .string()
+      .transform((value, ctx) => {
+        try {
+          return z
+            .record(
+              z.string().regex(/^[A-Z0-9][A-Z0-9.-]{0,15}$/u),
+              z.url({ protocol: /^https$/u }).refine((url) => {
+                const parsed = new URL(url);
+                return (
+                  !parsed.username &&
+                  !parsed.password &&
+                  !parsed.port &&
+                  !parsed.hash &&
+                  /^[a-z][a-z0-9.-]*\.[a-z]{2,}$/u.test(parsed.hostname) &&
+                  !parsed.hostname.endsWith(".local")
+                );
+              })
+            )
+            .parse(JSON.parse(value));
+        } catch {
+          ctx.addIssue({
+            code: "custom",
+            message:
+              "Expected public HTTPS issuer RSS URLs keyed by stock symbol.",
+          });
+          return z.NEVER;
+        }
+      })
+      .optional(),
+    OPENROUTER_API_KEY: requiredValue.optional(),
+    MARKET_QUOTE_GATEWAY_URL: z
+      .url()
+      .refine(isHttpsOrigin, "Use the HTTPS origin of the Toss gateway.")
+      .optional(),
+    MARKET_QUOTE_GATEWAY_TOKEN: requiredValue.optional(),
+    MARKET_QUOTE_CLIENT_ID: requiredValue.optional(),
+    MARKET_QUOTE_CLIENT_SECRET: requiredValue.optional(),
     VERCEL_BRANCH_URL: requiredValue.optional(),
     VERCEL_ENV: z.enum(["production", "preview", "development"]).optional(),
     VERCEL_PROJECT_ID: requiredValue.optional(),
@@ -107,9 +190,47 @@ export const env = createEnv({
   emptyStringAsUndefined: true,
 });
 
+// Read Telegram settings only in the channel and its Mini App routes.
+export function readTelegramPilotEnv() {
+  return createEnv({
+    server: {
+      TELEGRAM_BOT_USERNAME: z
+        .string()
+        .regex(/^[A-Za-z0-9_]{5,32}$/u)
+        .optional(),
+      TELEGRAM_BOT_TOKEN: requiredValue.optional(),
+      TELEGRAM_ALLOWED_USER_IDS: z
+        .string()
+        .transform((value) => value.split(",").map((id) => id.trim()))
+        .pipe(z.array(z.string().regex(/^[1-9]\d{0,15}$/u)))
+        .optional(),
+      TELEGRAM_PILOT_CHAT_ID: z
+        .string()
+        .regex(/^[1-9]\d{0,15}$/u)
+        .optional(),
+      TELEGRAM_WEBHOOK_SECRET_TOKEN: z
+        .string()
+        .regex(/^[A-Za-z0-9_-]{1,256}$/u)
+        .optional(),
+      TELEGRAM_MINI_APP_ORIGIN: z
+        .url()
+        .refine(
+          isHttpsOrigin,
+          "Use the HTTPS origin hosting the Telegram Mini App."
+        )
+        .optional(),
+    },
+    experimental__runtimeEnv: {},
+    emptyStringAsUndefined: true,
+  });
+}
+
 const authHostname = env.BETTER_AUTH_URL
   ? new URL(env.BETTER_AUTH_URL).hostname
   : undefined;
+
+export const localAgentEvalEnabled =
+  localDevelopment && env.OPENINSTINCT_AGENT_EVAL === "1";
 
 export const localPhoneAuthBypassEnabled =
   localDevelopment &&
