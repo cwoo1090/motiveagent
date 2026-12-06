@@ -26,6 +26,18 @@ import {
   parseVaultSetupSearchParams,
 } from "@shared/vault/schema";
 
+vi.mock(import("@shared/environment"), async (original) => {
+  const actual = await original();
+  return {
+    ...actual,
+    env: {
+      ...actual.env,
+      MARKET_QUOTE_GATEWAY_URL: "https://gateway.example.test",
+      MARKET_QUOTE_GATEWAY_TOKEN: "fixture-gateway-token",
+    },
+  };
+});
+
 afterEach(() => {
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
@@ -61,7 +73,7 @@ const accountData = {
     { accountType: "일반", accountSeq: 91, accountNo: "private-account" },
   ],
 };
-it("uses the stored key to read holdings, replays the same receipt and reuses the access token for a different request", async () => {
+it("uses the stored key to read holdings, replays the same receipt and reuses the gateway session for a different request", async () => {
   const scope = accessScopeForUser("telegram:123");
   const first = await prepareExistingCredential(scope, setup);
   if (!first.form) throw new Error("Missing private form.");
@@ -111,8 +123,11 @@ it("uses the stored key to read holdings, replays the same receipt and reuses th
   expect(await submit()).toEqual(blocked);
   expect(fetch).toHaveBeenCalledTimes(1);
   expect(fetch.mock.calls[0]?.[0]).toBe(
-    "https://openapi.tossinvest.com/oauth2/token"
+    "https://gateway.example.test/toss/oauth2/token"
   );
+  expect(fetch.mock.calls[0]?.[1]?.headers).toEqual({
+    "x-trading-history-gateway-key": "fixture-gateway-token",
+  });
   const body = fetch.mock.calls[0]?.[1]?.body;
   if (!(body instanceof URLSearchParams))
     throw new Error("Expected an OAuth form body.");
@@ -138,7 +153,12 @@ it("uses the stored key to read holdings, replays the same receipt and reuses th
   });
   expect(receipt.read?.summary).toContain("ABC");
   expect(fetch.mock.calls[3]?.[1]?.headers).toEqual({
-    authorization: "Bearer test-access-token",
+    "x-trading-history-gateway-key": "fixture-gateway-token",
+    authorization:
+      "Basic " +
+      Buffer.from(
+        credential.client_id + ":" + credential.client_secret
+      ).toString("base64"),
     accept: "application/json",
     "X-Tossinvest-Account": "91",
   });
@@ -154,7 +174,7 @@ it("uses the stored key to read holdings, replays the same receipt and reuses th
   expect(followUp.verification?.read?.lookup.operation).toBe("accounts");
   expect(followUp.verification?.read?.summary).toContain("1개");
   expect(fetch.mock.calls[4]?.[0]).toBe(
-    "https://openapi.tossinvest.com/api/v1/accounts"
+    "https://gateway.example.test/toss/api/v1/accounts"
   );
   expect(await submitExistingCredential(scope, { form: retry.form })).toEqual(
     receipt
@@ -301,7 +321,7 @@ it("keeps unlabeled pairs private and waits for the owner to map their fields be
   });
   expect(filtered.read?.summary).toContain("없어요");
   expect(z.coerce.string().parse(fetch.mock.calls.at(-1)?.[0])).toContain(
-    "symbol=ABC"
+    "https://gateway.example.test/toss/api/v1/holdings?symbol=ABC"
   );
   const sent = fetch.mock.calls.at(-3)?.[1]?.body;
   if (!(sent instanceof URLSearchParams))

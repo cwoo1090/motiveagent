@@ -1,29 +1,41 @@
 import { z } from "zod";
+import { env } from "@shared/environment";
 import type { ConnectionLookup, ConnectionRead } from "@shared/vault/lookup";
 import type { issuedCredentialSchema } from "@shared/vault/schema";
 import { providerJson } from "./http";
 
-const origin = "https://openapi.tossinvest.com";
+function tossGateway() {
+  const {
+    MARKET_QUOTE_GATEWAY_URL: origin,
+    MARKET_QUOTE_GATEWAY_TOKEN: token,
+  } = env;
+  if (!origin || !token) throw new Error("The Toss gateway is not configured.");
+  return { origin, headers: { "x-trading-history-gateway-key": token } };
+}
 export const tossSessionSchema = z.object({
   accessToken: z.string().min(1),
   expiresAt: z.number(),
 });
+type TossCredential = Extract<
+  z.infer<typeof issuedCredentialSchema>["credential"],
+  { kind: "client_credentials" }
+>;
+
 export async function authenticateToss(
-  credential: Extract<
-    z.infer<typeof issuedCredentialSchema>["credential"],
-    { kind: "client_credentials" }
-  >,
+  credential: TossCredential,
   signal: AbortSignal
 ) {
+  const gateway = tossGateway();
   const result = await providerJson(
     z.object({
       access_token: z.string().min(1),
       token_type: z.string().regex(/^bearer$/iu),
       expires_in: z.int().positive().optional(),
     }),
-    origin + "/oauth2/token",
+    new URL("/toss/oauth2/token", gateway.origin).href,
     {
       method: "POST",
+      headers: gateway.headers,
       signal,
       body: new URLSearchParams({
         grant_type: "client_credentials",
@@ -69,17 +81,25 @@ const holdingsNext =
   "특정 종목의 보유 수량과 평가손익을 보거나, 손실이 큰 종목부터 정리할 수 있어요.";
 
 export async function readTossAccount(
-  accessToken: string,
+  credential: TossCredential,
   lookup: ConnectionLookup,
   signal: AbortSignal
 ): Promise<ConnectionRead> {
+  const gateway = tossGateway();
   const headers = {
-    authorization: "Bearer " + accessToken,
+    ...gateway.headers,
+    // The gateway owns the Toss session and refreshes a rejected read once.
+    // Sharing this path with existing clients avoids competing token issuance.
+    authorization:
+      "Basic " +
+      Buffer.from(
+        credential.client_id + ":" + credential.client_secret
+      ).toString("base64"),
     accept: "application/json",
   };
   const { result: list } = await providerJson(
     accounts,
-    origin + "/api/v1/accounts",
+    new URL("/toss/api/v1/accounts", gateway.origin).href,
     { headers, signal }
   );
   if (lookup.operation === "accounts" || !list.length)
@@ -99,7 +119,7 @@ export async function readTossAccount(
   let failed = 0;
   // Bound fan-out across accounts and report the exact coverage in the reply.
   for (const [index, account] of list.slice(0, 8).entries()) {
-    const url = new URL("/api/v1/holdings", origin);
+    const url = new URL("/toss/api/v1/holdings", gateway.origin);
     if (lookup.symbol)
       url.searchParams.set("symbol", lookup.symbol.toUpperCase());
     try {

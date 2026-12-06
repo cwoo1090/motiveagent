@@ -70,7 +70,7 @@ export async function queryConnection(
         nextSession = await authenticateToss(credential, signal);
       }
       authenticated = true;
-      read = await readTossAccount(nextSession.accessToken, lookup, signal);
+      read = await readTossAccount(credential, lookup, signal);
     } else if (service.family === "github" && credential.kind === "api_key") {
       read = await readGitHub(credential.value, lookup, signal);
     } else if (
