@@ -1,0 +1,40 @@
+[
+  {
+    "command": "debate",
+    "description": "투자자 두 명을 골라 종목 토론"
+  },
+  {
+    "command": "backtest",
+    "description": "내 투자 전략 백테스트",
+    "question": "어떤 투자 전략을 과거 데이터로 시험해 볼까요? 종목, 매수·매도 규칙, 기간을 편하게 답장해 주세요.",
+    "example": "삼성전자 20일선 돌파 전략을 최근 3년간 시험해 줘",
+    "prompt": "Call run_backtest directly once the trading rules are clear. It fetches historical daily prices and executes the decision code you supply. If a crossover's moving-average periods or exit rule are unspecified, call ask_question for those details, then resume the backtest with the answer. Use the tool's approval to review the proposal. For a comparison use the saved run with kind replay. Include the result link when successful."
+  },
+  {
+    "command": "interview",
+    "description": "경영진 압박 면접",
+    "question": "어느 회사 경영진을 만나 보시겠어요? 회사명이나 티커를 답장해 주세요.",
+    "example": "마이크로소프트"
+  },
+  {
+    "command": "chart",
+    "description": "종목 차트 기술적 분석",
+    "question": "어떤 종목의 차트를 분석해 볼까요? 종목명이나 티커를 답장해 주세요. 기간도 함께 적을 수 있어요.",
+    "example": "삼성전자 최근 3개월",
+    "prompt": "Analyze the requested instrument with current candle data, using the requested period and indicators if provided. Explain trend, volume and any support or resistance levels the data supports. Attach the interactive price chart and state the candle timeframe and as-of date."
+  },
+  {
+    "command": "earnings",
+    "description": "최근 실적과 주가 반응 리뷰",
+    "question": "어떤 종목의 실적과 주가 반응을 볼까요? 종목명이나 티커를 답장해 주세요.",
+    "example": "코스트코",
+    "prompt": "Review the requested earnings release, defaulting to the latest one. Verify its date and key figures against company materials or filings, explain what changed, and compare the stock and a relevant benchmark over the same trading window around the release. Distinguish the observed price move from possible explanations."
+  },
+  {
+    "command": "compare",
+    "description": "두 종목의 사업과 실적 비교",
+    "question": "어떤 두 종목을 비교할까요? 종목명이나 티커 두 개를 답장해 주세요. 궁금한 지표도 함께 적을 수 있어요.",
+    "example": "삼성전자와 SK하이닉스",
+    "prompt": "Compare the two requested companies on their business drivers and comparable financial measures, using sources and clearly dated periods. Honor any comparison metric the user specified. Highlight the differences and the next item worth checking in each company's disclosures. If only one company is identified, ask which company to compare it with."
+  }
+]
